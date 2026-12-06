@@ -87,7 +87,7 @@
 在本地电脑（需安装 Node.js 18+）克隆本仓库：
 
 ```bash
-git clone https://github.com/limaoswag-wq/antigravity-family-hub.git
+git clone https://github.com/limaoswag/antigravity-family-hub.git
 cd antigravity-family-hub
 ```
 
