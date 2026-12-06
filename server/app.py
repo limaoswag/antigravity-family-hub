@@ -786,14 +786,16 @@ class Store:
                     member_hourly_today.setdefault(mid_s, {})
                     member_hourly_today[mid_s][hr] = member_hourly_today[mid_s].get(hr, 0.0) + safe_num(hb.get("costUsd"))
 
+            # 合并每个活跃成员在该池子的 5h / 周费用（优先客户端原生上报，缺失时自动用服务端记录兜底；跨 5h 重置自动忽略离线旧缓存）
             for p in pools:
                 pk = str(p.get("poolKey") or "")
                 plabel = str(p.get("poolLabel") or pk)
                 used_5h_pct = max(0.0, min(100.0, safe_num(p.get("usedPct"), 100.0 - safe_num(p.get("remainingPct"), 100.0))))
                 used_week_pct = max(0.0, min(100.0, safe_num(p.get("weeklyUsedPct"), 100.0 - safe_num(p.get("weeklyRemainingPct"), 100.0))))
 
-                # 推算该池当前 5h 窗口起点对应的本地小时字符串（例如 "15:00"）
+                # 推算该池当前 5h 窗口起点（UTC 与本地小时字符串）
                 reset_dt = parse_iso_utc(p.get("resetTime"))
+                c5_start_utc = (reset_dt - timedelta(hours=5)) if reset_dt else None
                 c5_start_hour_str = None
                 if reset_dt:
                     start_local = reset_dt - timedelta(hours=5) + timedelta(hours=tz_offset_hours)
@@ -802,7 +804,6 @@ class Store:
                     elif start_local.strftime("%Y-%m-%d") < latest_report_date:
                         c5_start_hour_str = "00:00"
 
-                # 合并每个活跃成员在该池子的 5h / 周费用（优先客户端原生上报，缺失时自动用服务端记录兜底）
                 pool_entries = dict(pool_member_cycles.get(pk, {}))
                 for m_row in members_rows:
                     mid_m = m_row["id"]
@@ -810,9 +811,19 @@ class Store:
                     cur_5h = safe_num(existing.get("cycle5hCostUsd")) if existing else 0.0
                     cur_wk = safe_num(existing.get("cycleWeeklyCostUsd")) if existing else 0.0
 
+                    # 若成员最后上报时间早于当前 5h 窗口起点，说明其 5h 缓存已过期（上一轮周期），本轮 5h 归零
+                    m_last_seen_dt = None
+                    for s_m in snaps_by_member.get(mid_m, []):
+                        dt_s = parse_iso_utc(s_m["last_seen_at"])
+                        if dt_s and (m_last_seen_dt is None or dt_s > m_last_seen_dt):
+                            m_last_seen_dt = dt_s
+                    stale_5h = bool(c5_start_utc and m_last_seen_dt and m_last_seen_dt < c5_start_utc)
+                    if stale_5h:
+                        cur_5h = 0.0
+
                     fb_wk = fallback_week_by_pool.get(pk, {}).get(mid_m, 0.0)
                     fb_5h = 0.0
-                    if cur_5h <= 0 and c5_start_hour_str is not None and mid_m in member_hourly_today:
+                    if not stale_5h and cur_5h <= 0 and c5_start_hour_str is not None and mid_m in member_hourly_today:
                         today_pool_costs = fallback_today_pool_ratio.get(mid_m, {})
                         today_sum = sum(today_pool_costs.values())
                         pool_share_today = (today_pool_costs.get(pk, 0.0) / today_sum) if today_sum > 0 else 0.0
@@ -820,7 +831,7 @@ class Store:
                             hr_sum = sum(v for h_k, v in member_hourly_today[mid_m].items() if h_k >= c5_start_hour_str)
                             fb_5h = hr_sum * pool_share_today
 
-                    eff_5h = cur_5h if cur_5h > 0 else fb_5h
+                    eff_5h = 0.0 if stale_5h else (cur_5h if cur_5h > 0 else fb_5h)
                     eff_wk = cur_wk if cur_wk > 0 else fb_wk
                     if eff_5h > 0 or eff_wk > 0:
                         if not existing:
@@ -839,12 +850,19 @@ class Store:
                         else:
                             existing = {**existing}
                             pool_entries[mid_m] = existing
-                        if cur_5h <= 0 and fb_5h > 0:
+                        if stale_5h:
+                            existing["cycle5hCostUsd"] = 0.0
+                            existing["cycle5hCalls"] = 0
+                            existing["cycle5hTokens"] = 0
+                        elif cur_5h <= 0 and fb_5h > 0:
                             existing["cycle5hCostUsd"] = fb_5h
                             existing["estimated5h"] = True
                         if cur_wk <= 0 and fb_wk > 0:
                             existing["cycleWeeklyCostUsd"] = fb_wk
                             existing["estimatedWeekly"] = True
+                    elif existing and stale_5h:
+                        existing = {**existing, "cycle5hCostUsd": 0.0, "cycle5hCalls": 0, "cycle5hTokens": 0}
+                        pool_entries[mid_m] = existing
 
                 sum_5h = sum(safe_num(x.get("cycle5hCostUsd")) for x in pool_entries.values())
                 sum_wk = sum(safe_num(x.get("cycleWeeklyCostUsd")) for x in pool_entries.values())

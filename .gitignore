@@ -1,9 +1,12 @@
 # 严禁提交真实成员配置、密码、Token 与专属安装包
 members-config.json
+members-config-*.json
 server/config.json
+server/config-*.json
 plugin-src/family-report.json
 plugin-src/.family-report-status.json
 dist-zips/
+dist-zips-*/
 
 # 运行时数据库与临时文件
 server/data/
