@@ -197,6 +197,7 @@ export async function collectSanitizedReport(dispatchBridgeApiRequest, cfg, plug
       month: pickModelBreakdown(monthData?.modelBreakdown),
     },
     quotaPools: pickQuotaPools(todayData?.quotas?.pools),
+    quotaIsStale: Boolean(todayData?.quotas?.meta?.isStale),
     hourlyToday: pickHourlyToday(todayData?.consumption?.trendSeries),
   };
 }

@@ -123,6 +123,24 @@
       background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
       padding: 9px 13px; border-radius: 10px; font-size: 12.5px; margin-bottom: 14px;
     }
+    .anomaly-stack { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+    .anomaly-item {
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px;
+      padding: 10px 14px; border-radius: 12px; font-size: 12.5px;
+      border: 1px solid #fde68a; background: #fffbeb; color: #92400e;
+    }
+    .anomaly-item.danger { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+    .anomaly-item b { font-size: 13px; }
+    .bar-seg-gap {
+      height: 100%;
+      background: repeating-linear-gradient(-45deg, #f87171, #f87171 4px, #fecaca 4px, #fecaca 8px);
+      border-left: 1px solid rgba(255, 255, 255, 0.8);
+    }
+    .gap-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11.5px; padding: 3px 9px; border-radius: 7px; font-weight: 600;
+      color: #b91c1c; background: #fef2f2; border: 1px dashed #fca5a5; white-space: nowrap;
+    }
 
     /* Visual Row: Share Donut + Quota Pools */
     .overview-row { display: grid; grid-template-columns: 1fr 1.55fr; gap: 16px; margin-bottom: 18px; align-items: stretch; }
@@ -371,6 +389,8 @@
     </header>
 
     <div class="filter-bar" id="filterBar"></div>
+
+    <div class="anomaly-stack hidden" id="anomalyBox"></div>
 
     <section class="grid-4" id="kpiGrid"></section>
 
@@ -637,6 +657,7 @@
         onlineCount: 3,
         memberCount: 5,
         unreportedMembers: [],
+        anomalies: [],
         members,
         models: Object.values(modMap).sort((a, b) => b.costUsd - a.costUsd),
         quota: {
@@ -645,9 +666,11 @@
           pools: [
             {
               poolKey: 'Gemini', poolLabel: 'Gemini 模型池', has5h: true, hasWeekly: true,
-              remainingPct: 78.4, usedPct: 21.6, resetTime: new Date(now + 3.4 * 3600e3).toISOString(),
+              remainingPct: 76.0, usedPct: 24.0, resetTime: new Date(now + 3.4 * 3600e3).toISOString(),
               weeklyRemainingPct: 64.2, weeklyUsedPct: 35.8, weeklyResetTime: new Date(now + 5.2 * 86400e3).toISOString(),
               familyReported5hCostUsd: 24.6, familyReportedWeeklyCostUsd: 168.4,
+              unattributed5hPct: 2.4, unattributedWeeklyPct: 0, gap5hUsd: 4.8, gapWeeklyUsd: 0,
+              calibration: { full5hUsd: 200, samples5h: 8, source5h: 'calibrated', fullWeeklyUsd: 800, samplesWeekly: 6, sourceWeekly: 'calibrated', hasConflict: false },
               memberBreakdown: [
                 { memberId: 'm2', memberName: 'Mia (macOS)', cycle5hCostUsd: 9.8, cycleWeeklyCostUsd: 62.4, cycle5hPoolPct: 8.6, cycleWeeklyPoolPct: 13.3 },
                 { memberId: 'm3', memberName: 'Leo (双机)', cycle5hCostUsd: 7.4, cycleWeeklyCostUsd: 48.2, cycle5hPoolPct: 6.5, cycleWeeklyPoolPct: 10.2 },
@@ -660,6 +683,8 @@
               remainingPct: 86.0, usedPct: 14.0, resetTime: new Date(now + 2.1 * 3600e3).toISOString(),
               weeklyRemainingPct: 32.5, weeklyUsedPct: 67.5, weeklyResetTime: new Date(now + 4.5 * 86400e3).toISOString(),
               familyReported5hCostUsd: 4.2, familyReportedWeeklyCostUsd: 46.5,
+              unattributed5hPct: 0, unattributedWeeklyPct: 0, gap5hUsd: 0, gapWeeklyUsd: 0,
+              calibration: { full5hUsd: 40, samples5h: 5, source5h: 'calibrated', fullWeeklyUsd: 80, samplesWeekly: 5, sourceWeekly: 'calibrated', hasConflict: false },
               memberBreakdown: [
                 { memberId: 'm3', memberName: 'Leo (双机)', cycle5hCostUsd: 2.8, cycleWeeklyCostUsd: 26.4, cycle5hPoolPct: 9.3, cycleWeeklyPoolPct: 38.3 },
                 { memberId: 'm1', memberName: 'Alex (管理员)', cycle5hCostUsd: 1.4, cycleWeeklyCostUsd: 20.1, cycle5hPoolPct: 4.7, cycleWeeklyPoolPct: 29.2 },
@@ -722,6 +747,20 @@
           render(d);
         });
       });
+
+      // Anomaly & Conflict Alerts Banner
+      const anomalies = d.anomalies || [];
+      if (anomalies.length) {
+        $('anomalyBox').innerHTML = anomalies.map((a) => `
+          <div class="anomaly-item ${a.severity === 'danger' ? 'danger' : ''}">
+            <b>⚠ ${esc(a.title)}</b>
+            <span>${esc(a.detail)}</span>
+          </div>
+        `).join('');
+        $('anomalyBox').classList.remove('hidden');
+      } else {
+        $('anomalyBox').classList.add('hidden');
+      }
 
       // KPIs
       const t = activeMember ? activeMember.metrics : (d.totals || {});
@@ -806,23 +845,35 @@
         $('poolsGrid').innerHTML = '<div class="kpi-sub">暂无配额池快照</div>';
       } else {
         $('quotaMeta').textContent = `观测自 ${q.reportedBy} · ${fmtAge(q.ageSec)}`;
-        const buildStackedBar = (membersList, pctKey, costKey, fallbackUsedPct, remPct) => {
+        const buildStackedBar = (membersList, pctKey, costKey, unattrPct, gapUsd, fallbackUsedPct, remPct) => {
           const segs = (membersList || []).filter((x) => Number(x[pctKey] || 0) > 0);
-          if (!segs.length) {
+          const unattr = Number(unattrPct || 0);
+          if (!segs.length && unattr <= 0) {
             const w = Math.max(0, Math.min(100, Number(fallbackUsedPct || 0)));
             return `<div class="bar-fill ${pctColor(remPct)}" style="width:${w}%"></div>`;
           }
-          return segs.map((x) => {
+          const memberHtml = segs.map((x) => {
             const c = memberColor(x.memberId || x.memberName);
             const pct = Math.max(0.6, Math.min(100, Number(x[pctKey] || 0)));
             const dim = selectedMemberId && selectedMemberId !== x.memberId ? 'opacity:.22;' : '';
             return `<div class="bar-seg" style="${dim}width:${pct}%;background:${c.bar}" title="${esc(x.memberName)}：占整池 ${Number(x[pctKey] || 0).toFixed(1)}%（${fmtUsd(x[costKey])}）"></div>`;
           }).join('');
+          const gapHtml = unattr >= 0.5
+            ? `<div class="bar-seg-gap" style="width:${Math.min(100, unattr)}%" title="未归因 / 未上报缺口：${unattr.toFixed(1)}%（约 ${fmtUsd(gapUsd)}）"></div>`
+            : '';
+          return memberHtml + gapHtml;
         };
 
         $('poolsGrid').innerHTML = q.pools.map((p) => {
           const used5h = p.usedPct != null ? Number(p.usedPct) : (p.remainingPct != null ? +(100 - Number(p.remainingPct)).toFixed(1) : 0);
           const usedWk = p.weeklyUsedPct != null ? Number(p.weeklyUsedPct) : (p.weeklyRemainingPct != null ? +(100 - Number(p.weeklyRemainingPct)).toFixed(1) : 0);
+          const u5 = Number(p.unattributed5hPct || 0);
+          const uw = Number(p.unattributedWeeklyPct || 0);
+          const cal = p.calibration || {};
+          const calLabel = cal.fullWeeklyUsd
+            ? `满池参考 5h $${Math.round(cal.full5hUsd || 0)}${cal.source5h === 'calibrated' ? '(已校准)' : ''} / 周 $${Math.round(cal.fullWeeklyUsd)}${cal.sourceWeekly === 'calibrated' ? '(已校准)' : ''}`
+            : `已报 5h ${fmtUsd(p.familyReported5hCostUsd)} / 周 ${fmtUsd(p.familyReportedWeeklyCostUsd)}`;
+
           const mb = (p.memberBreakdown || []).map((x) => {
             const c = memberColor(x.memberId || x.memberName);
             const dim = selectedMemberId && selectedMemberId !== x.memberId ? 'opacity:.32;' : '';
@@ -830,26 +881,30 @@
             const pw = Number(x.cycleWeeklyPoolPct || 0).toFixed(1);
             return `<span class="member-chip" style="${dim}${memberChipStyle(x.memberId || x.memberName)}" title="5h 等效 ${fmtUsd(x.cycle5hCostUsd)} / 周等效 ${fmtUsd(x.cycleWeeklyCostUsd)}"><span class="dot" style="background:${c.bar}"></span>${esc(x.memberName)} · 5h ${p5}% / 周 ${pw}%</span>`;
           }).join('');
+          const gapChip = (u5 >= 1.0 || uw >= 1.0)
+            ? `<span class="gap-chip" title="未上报缺口估算：5h 约 ${fmtUsd(p.gap5hUsd)} / 周约 ${fmtUsd(p.gapWeeklyUsd)}">⚠ 未归因缺口 · 5h ${u5.toFixed(1)}% / 周 ${uw.toFixed(1)}%</span>`
+            : '';
+
           return `
             <div class="pool-box">
               <div class="pool-head">
                 <span class="pool-name">${esc(p.poolLabel)}</span>
-                <span class="section-sub">已报 5h ${fmtUsd(p.familyReported5hCostUsd)} / 周 ${fmtUsd(p.familyReportedWeeklyCostUsd)}</span>
+                <span class="section-sub">${esc(calLabel)}</span>
               </div>
               ${p.has5h ? `
                 <div class="bar-row">
                   <div class="bar-meta"><span>5h 已用 <b>${used5h.toFixed(1)}%</b>（剩 ${p.remainingPct ?? '—'}%）</span><span>重置 ${fmtReset(p.resetTime)}</span></div>
-                  <div class="bar-track">${buildStackedBar(p.memberBreakdown, 'cycle5hPoolPct', 'cycle5hCostUsd', used5h, p.remainingPct)}</div>
+                  <div class="bar-track">${buildStackedBar(p.memberBreakdown, 'cycle5hPoolPct', 'cycle5hCostUsd', u5, p.gap5hUsd, used5h, p.remainingPct)}</div>
                 </div>` : ''}
               ${p.hasWeekly ? `
                 <div class="bar-row">
                   <div class="bar-meta"><span>本周已用 <b>${usedWk.toFixed(1)}%</b>（剩 ${p.weeklyRemainingPct ?? '—'}%）</span><span>重置 ${fmtReset(p.weeklyResetTime)}</span></div>
-                  <div class="bar-track">${buildStackedBar(p.memberBreakdown, 'cycleWeeklyPoolPct', 'cycleWeeklyCostUsd', usedWk, p.weeklyRemainingPct)}</div>
+                  <div class="bar-track">${buildStackedBar(p.memberBreakdown, 'cycleWeeklyPoolPct', 'cycleWeeklyCostUsd', uw, p.gapWeeklyUsd, usedWk, p.weeklyRemainingPct)}</div>
                 </div>` : ''}
-              ${mb ? `<div class="chips" style="margin-top:10px">${mb}</div>` : ''}
+              ${(mb || gapChip) ? `<div class="chips" style="margin-top:10px">${mb}${gapChip}</div>` : ''}
             </div>
           `;
-        }).join('') + '<div class="quota-footnote" style="grid-column:1/-1">注：各成员 5h / 周额度百分比按已上报成员费用与官方池消耗比例估算；色条左侧为各成员已用，右侧灰色为剩余可用额度。</div>';
+        }).join('') + '<div class="quota-footnote" style="grid-column:1/-1">注：成员占比基于校准整池容量计算（绝不将未上报消耗摊派到在线成员头上）；红白斜纹段代表官方掉血但尚未归因到个人的缺口，右侧灰色为剩余可用额度。</div>';
       }
 
       renderHourlyChart(d);

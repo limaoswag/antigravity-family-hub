@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
 Antigravity 家庭组用量集中监控服务端（Python 3.12 标准库，零外部依赖，SQLite WAL 存储）。
+
+核心对账能力（借鉴 agy-family-monitor 开源校准思想）：
+1. 持久化 hourly_history 小时表：跨零点、跨 5h/周重置无缝精准按时间区间汇总；
+2. 多成员配额观测防污染与冲突检测：过滤过期缓存，不同成员同期读数差 >10% 时告警；
+3. 自动中位数整池容量校准：用连续窗口官方掉血与同期全组真实费用校准满池 USD；
+4. 独立「未归因/未上报缺口」核算与异常预警：不再将未上报消耗强行摊派到在线成员头上。
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import json
 import os
 import secrets
 import sqlite3
+import statistics
 import sys
 import threading
 import time
@@ -30,6 +37,18 @@ MAX_BODY_BYTES = 512 * 1024
 SESSION_TTL_SEC = 7 * 24 * 3600
 COOKIE_NAME = "agy_family_session"
 DB_LOCK = threading.Lock()
+
+# 默认整池参考估值（USD）；可通过 config.json 的 poolEstimates 覆盖，并随校准样本动态收敛
+DEFAULT_POOL_ESTIMATES: dict[str, dict[str, float]] = {
+    "Gemini": {"5h": 200.0, "weekly": 1000.0},
+    "Claude & GPT": {"5h": 40.0, "weekly": 80.0},
+}
+CONFLICT_WINDOW_MS = 15 * 60 * 1000
+CONFLICT_DIFF_PCT = 10.0
+GAP_MIN_USD = 5.0
+GAP_MIN_RATIO = 0.30
+MAX_CALIBRATION_SAMPLES = 30
+MIN_CALIBRATION_SAMPLES = 3
 
 
 def utc_now_iso() -> str:
@@ -52,7 +71,7 @@ def infer_pool_key(family: str, model: str) -> str:
     txt = f"{family} {model}".lower()
     if any(k in txt for k in ("claude", "sonnet", "opus", "haiku", "gpt", "openai", "o1", "o3", "o4")):
         return "Claude & GPT"
-    if "gemini" in txt or "neon" in txt or "carbon" in txt or "hydrogen" in txt or "argon" in txt:
+    if any(k in txt for k in ("gemini", "neon", "carbon", "hydrogen", "argon")):
         return "Gemini"
     return "Gemini"
 
@@ -85,6 +104,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
     cfg.setdefault("dashboardPassword", "")
     cfg.setdefault("sessionSecret", "")
     cfg.setdefault("members", [])
+    cfg.setdefault("poolEstimates", {})
     if not cfg["sessionSecret"]:
         cfg["sessionSecret"] = sha256_hex(f"agy-family-{cfg['dashboardPassword']}-{config_path}")
     return cfg
@@ -97,12 +117,24 @@ class Store:
         members_cfg: list[dict[str, Any]],
         start_date: str = "2026-12-06",
         start_hour: str = "06:00",
+        pool_estimates: dict[str, Any] | None = None,
     ):
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(path)
         self.start_date = str(start_date or "2026-12-06")[:10]
-        self.start_hour = str(start_hour or "06:00")[:5]
+        self.start_hour = str(start_hour or "00:00")[:5]
+        self.pool_estimates: dict[str, dict[str, float]] = {
+            k: dict(v) for k, v in DEFAULT_POOL_ESTIMATES.items()
+        }
+        if isinstance(pool_estimates, dict):
+            for pk, vals in pool_estimates.items():
+                if isinstance(vals, dict):
+                    cur = self.pool_estimates.setdefault(pk, {"5h": 100.0, "weekly": 400.0})
+                    if "5h" in vals and safe_num(vals["5h"]) > 0:
+                        cur["5h"] = safe_num(vals["5h"])
+                    if "weekly" in vals and safe_num(vals["weekly"]) > 0:
+                        cur["weekly"] = safe_num(vals["weekly"])
         self._init_db()
         self.sync_members(members_cfg)
         self.recalculate_start_date_history()
@@ -159,12 +191,28 @@ class Store:
                     total_tokens INTEGER NOT NULL DEFAULT 0,
                     cost_usd REAL NOT NULL DEFAULT 0,
                     saved_cost_usd REAL NOT NULL DEFAULT 0,
+                    models_json TEXT NOT NULL DEFAULT '[]',
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (report_date, member_id, device_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_daily_history_date
                     ON daily_history(report_date);
+
+                CREATE TABLE IF NOT EXISTS hourly_history (
+                    report_date TEXT NOT NULL,
+                    hour TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (report_date, hour, member_id, device_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_hourly_history_date_hour
+                    ON hourly_history(report_date, hour);
 
                 CREATE TABLE IF NOT EXISTS quota_latest (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -174,6 +222,41 @@ class Store:
                     updated_ms INTEGER NOT NULL,
                     pools_json TEXT NOT NULL DEFAULT '[]'
                 );
+
+                CREATE TABLE IF NOT EXISTS quota_observations (
+                    member_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    member_name TEXT NOT NULL,
+                    is_stale INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    pools_json TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (member_id, device_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS pool_baselines (
+                    pool_key TEXT NOT NULL,
+                    bucket TEXT NOT NULL,
+                    used_pct REAL NOT NULL,
+                    reset_time TEXT NOT NULL DEFAULT '',
+                    family_usd REAL NOT NULL DEFAULT 0,
+                    observed_ms INTEGER NOT NULL,
+                    PRIMARY KEY (pool_key, bucket)
+                );
+
+                CREATE TABLE IF NOT EXISTS calibration_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pool_key TEXT NOT NULL,
+                    bucket TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    observed_ms INTEGER NOT NULL,
+                    delta_used_pct REAL NOT NULL,
+                    delta_family_usd REAL NOT NULL,
+                    implied_full_usd REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_cal_pool_bucket
+                    ON calibration_samples(pool_key, bucket, id DESC);
                 """
             )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(device_snapshots)").fetchall()}
@@ -187,6 +270,58 @@ class Store:
                     "ALTER TABLE daily_history ADD COLUMN models_json TEXT NOT NULL DEFAULT '[]'"
                 )
             conn.execute("DELETE FROM daily_history WHERE report_date < ?", (self.start_date,))
+            conn.execute("DELETE FROM hourly_history WHERE report_date < ?", (self.start_date,))
+
+            # 首次升级时从 device_snapshots 回填 hourly_history 与 quota_observations
+            snaps = conn.execute("SELECT * FROM device_snapshots").fetchall()
+            name_rows = conn.execute("SELECT id, name FROM members").fetchall()
+            name_map = {r["id"]: r["name"] for r in name_rows}
+            for s in snaps:
+                rdate = str(s["report_date"] or "")
+                if rdate >= self.start_date:
+                    raw_h = s["hourly_today_json"] if "hourly_today_json" in s.keys() else "[]"
+                    for hb in json.loads(raw_h or "[]"):
+                        hr = str(hb.get("hour") or "")[:5]
+                        if not hr or (rdate == self.start_date and self.start_hour and hr < self.start_hour):
+                            continue
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO hourly_history(
+                                report_date, hour, member_id, device_id,
+                                calls, tokens, cost_usd, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rdate,
+                                hr,
+                                s["member_id"],
+                                s["device_id"],
+                                safe_int(hb.get("calls")),
+                                safe_int(hb.get("tokens")),
+                                round(safe_num(hb.get("costUsd")), 4),
+                                s["last_seen_at"],
+                            ),
+                        )
+                q_raw = s["quota_pools_json"] or "[]"
+                if json.loads(q_raw):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO quota_observations(
+                            member_id, device_id, member_name, is_stale,
+                            updated_at, updated_ms, pools_json
+                        )
+                        VALUES (?, ?, ?, 0, ?, ?, ?)
+                        """,
+                        (
+                            s["member_id"],
+                            s["device_id"],
+                            name_map.get(s["member_id"], s["member_id"]),
+                            s["last_seen_at"],
+                            int(s["last_seen_ms"] or 0),
+                            q_raw,
+                        ),
+                    )
 
     def sync_members(self, members_cfg: list[dict[str, Any]]) -> None:
         now = utc_now_iso()
@@ -230,10 +365,14 @@ class Store:
             return dict(row) if row else None
 
     def _calc_effective_today(
-        self, report_date: str, today: dict[str, Any], m_today: list[dict[str, Any]], hourly_today: list[dict[str, Any]]
+        self,
+        report_date: str,
+        today: dict[str, Any],
+        m_today: list[dict[str, Any]],
+        hourly_today: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """对起始日(重置当天)剔除 start_hour 之前的旧周期小时用量。"""
-        if report_date != self.start_date or not self.start_hour or not hourly_today:
+        if report_date != self.start_date or not self.start_hour or self.start_hour <= "00:00" or not hourly_today:
             return today, m_today
         post_hours = [h for h in hourly_today if str(h.get("hour") or "") >= self.start_hour]
         post_calls = sum(safe_int(h.get("calls")) for h in post_hours)
@@ -324,6 +463,185 @@ class Store:
                     ),
                 )
 
+    def _get_calibrated_full_usd(self, conn: sqlite3.Connection, pool_key: str, bucket: str) -> tuple[float, int, str]:
+        """返回 (整池估值USD, 校准样本数, 来源 'calibrated'|'reference')。"""
+        base_default = self.pool_estimates.get(pool_key, {"5h": 100.0, "weekly": 400.0}).get(bucket, 100.0)
+        rows = conn.execute(
+            """
+            SELECT implied_full_usd FROM calibration_samples
+            WHERE pool_key = ? AND bucket = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (pool_key, bucket, MAX_CALIBRATION_SAMPLES),
+        ).fetchall()
+        vals = [safe_num(r["implied_full_usd"]) for r in rows if safe_num(r["implied_full_usd"]) > 0]
+        if len(vals) >= MIN_CALIBRATION_SAMPLES:
+            return round(float(statistics.median(vals)), 2), len(vals), "calibrated"
+        return round(float(base_default), 2), len(vals), "reference"
+
+    def _detect_conflicts_in_conn(
+        self, conn: sqlite3.Connection, now_ms: int
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        """检测 15 分钟内不同成员上报的非过期配额读数是否冲突（差值 >10%）。"""
+        cutoff = now_ms - CONFLICT_WINDOW_MS
+        obs_rows = conn.execute(
+            """
+            SELECT member_id, member_name, updated_at, updated_ms, pools_json
+            FROM quota_observations
+            WHERE is_stale = 0 AND updated_ms >= ?
+            ORDER BY updated_ms DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        # 按 (pool_key, member_id) 保留最新观测
+        by_pool_member: dict[str, dict[str, dict[str, Any]]] = {}
+        for r in obs_rows:
+            mid = r["member_id"]
+            for p in json.loads(r["pools_json"] or "[]"):
+                pk = str(p.get("poolKey") or "")
+                if not pk:
+                    continue
+                pmap = by_pool_member.setdefault(pk, {})
+                if mid in pmap:
+                    continue
+                pmap[mid] = {
+                    "memberId": mid,
+                    "memberName": r["member_name"],
+                    "poolLabel": str(p.get("poolLabel") or pk),
+                    "rem5h": p.get("remainingPct"),
+                    "remWk": p.get("weeklyRemainingPct"),
+                    "updatedAt": r["updated_at"],
+                }
+
+        conflicts: list[dict[str, Any]] = []
+        conflicted_pools: set[str] = set()
+        for pk, pmap in by_pool_member.items():
+            items = list(pmap.values())
+            if len(items) < 2:
+                continue
+            for field, label in (("rem5h", "5小时剩余"), ("remWk", "本周剩余")):
+                valid = [x for x in items if x.get(field) is not None]
+                if len(valid) < 2:
+                    continue
+                lo = min(valid, key=lambda x: safe_num(x[field]))
+                hi = max(valid, key=lambda x: safe_num(x[field]))
+                diff = round(safe_num(hi[field]) - safe_num(lo[field]), 1)
+                if diff > CONFLICT_DIFF_PCT:
+                    conflicted_pools.add(pk)
+                    conflicts.append(
+                        {
+                            "poolKey": pk,
+                            "poolLabel": hi["poolLabel"],
+                            "bucket": "5h" if field == "rem5h" else "weekly",
+                            "diffPct": diff,
+                            "summary": f"{hi['poolLabel']} {label}读数冲突：{lo['memberName']}({lo[field]}%) vs {hi['memberName']}({hi[field]}%)，相差 {diff}%（可能切错了账号）",
+                        }
+                    )
+        return conflicts, conflicted_pools
+
+    def _update_calibration_baselines(
+        self,
+        conn: sqlite3.Connection,
+        now_iso: str,
+        now_ms: int,
+        quota_pools: list[dict[str, Any]],
+        conflicted_pools: set[str],
+    ) -> None:
+        """基于连续官方水位下降与同期全组真实上报增量，增量采集整池校准样本。"""
+        # 仅当无读数冲突、且当前有 >=2 名成员在线或所有已绑定成员都在近 15 分钟内上报时，才允许写入校准样本
+        snaps = conn.execute("SELECT member_id, last_seen_ms, quota_pools_json FROM device_snapshots").fetchall()
+        active_members = {r["id"] for r in conn.execute("SELECT id FROM members WHERE active = 1").fetchall()}
+        reported_members = {s["member_id"] for s in snaps if s["member_id"] in active_members}
+        # 计算所有设备当前上报的各池周期费用（仅统计 15 分钟内在线成员，避免离线滞后污染样本）
+        fresh_cutoff = now_ms - 15 * 60 * 1000
+        all_reported_fresh = bool(reported_members) and all(
+            any(s["member_id"] == mid and int(s["last_seen_ms"] or 0) >= fresh_cutoff for s in snaps)
+            for mid in reported_members
+        )
+        # 按池子汇总全组最近一次在日历中的周期费用
+        fam_5h: dict[str, float] = {}
+        fam_wk: dict[str, float] = {}
+        for s in snaps:
+            for qp in json.loads(s["quota_pools_json"] or "[]"):
+                pk = str(qp.get("poolKey") or "")
+                if not pk:
+                    continue
+                if int(s["last_seen_ms"] or 0) >= fresh_cutoff:
+                    fam_5h[pk] = fam_5h.get(pk, 0.0) + safe_num(qp.get("cycle5hCostUsd"))
+                fam_wk[pk] = fam_wk.get(pk, 0.0) + safe_num(qp.get("cycleWeeklyCostUsd"))
+
+        for p in quota_pools:
+            pk = str(p.get("poolKey") or "")
+            if not pk or pk in conflicted_pools:
+                continue
+            for bucket, has_flag, used_val, reset_val, fam_usd in (
+                (
+                    "5h",
+                    bool(p.get("has5h")),
+                    max(0.0, min(100.0, safe_num(p.get("usedPct"), 100.0 - safe_num(p.get("remainingPct"), 100.0)))),
+                    str(p.get("resetTime") or ""),
+                    fam_5h.get(pk, 0.0),
+                ),
+                (
+                    "weekly",
+                    bool(p.get("hasWeekly")),
+                    max(0.0, min(100.0, safe_num(p.get("weeklyUsedPct"), 100.0 - safe_num(p.get("weeklyRemainingPct"), 100.0)))),
+                    str(p.get("weeklyResetTime") or ""),
+                    fam_wk.get(pk, 0.0),
+                ),
+            ):
+                if not has_flag:
+                    continue
+                prev = conn.execute(
+                    "SELECT * FROM pool_baselines WHERE pool_key = ? AND bucket = ?",
+                    (pk, bucket),
+                ).fetchone()
+                if prev is None:
+                    conn.execute(
+                        "INSERT INTO pool_baselines(pool_key, bucket, used_pct, reset_time, family_usd, observed_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                        (pk, bucket, used_val, reset_val, fam_usd, now_ms),
+                    )
+                    continue
+
+                prev_used = safe_num(prev["used_pct"])
+                prev_reset = str(prev["reset_time"] or "")
+                prev_usd = safe_num(prev["family_usd"])
+                prev_ms = int(prev["observed_ms"] or 0)
+                elapsed_ms = now_ms - prev_ms
+
+                # 发生重置、额度回升或采样间隔超过 90 分钟 → 重建基线
+                if (reset_val and prev_reset and reset_val != prev_reset) or used_val < prev_used - 0.5 or elapsed_ms > 90 * 60 * 1000:
+                    conn.execute(
+                        "UPDATE pool_baselines SET used_pct=?, reset_time=?, family_usd=?, observed_ms=? WHERE pool_key=? AND bucket=?",
+                        (used_val, reset_val, fam_usd, now_ms, pk, bucket),
+                    )
+                    continue
+
+                delta_pct = round(used_val - prev_used, 2)
+                delta_usd = round(fam_usd - prev_usd, 4)
+                # 足够显著的变化且全员在线无明显积压才采集校准样本（拒绝偏离已有估值 >50% 的异常缺口）
+                if delta_pct >= 1.5 and delta_usd >= 1.5 and elapsed_ms >= 3 * 60 * 1000:
+                    implied = delta_usd / (delta_pct / 100.0)
+                    cur_est, sample_cnt, _ = self._get_calibrated_full_usd(conn, pk, bucket)
+                    within_bounds = (0.35 * cur_est <= implied <= 2.2 * cur_est) if sample_cnt < MIN_CALIBRATION_SAMPLES else (0.55 * cur_est <= implied <= 1.65 * cur_est)
+                    if all_reported_fresh and within_bounds:
+                        conn.execute(
+                            """
+                            INSERT INTO calibration_samples(
+                                pool_key, bucket, observed_at, observed_ms,
+                                delta_used_pct, delta_family_usd, implied_full_usd
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (pk, bucket, now_iso, now_ms, delta_pct, delta_usd, round(implied, 2)),
+                        )
+                    conn.execute(
+                        "UPDATE pool_baselines SET used_pct=?, reset_time=?, family_usd=?, observed_ms=? WHERE pool_key=? AND bucket=?",
+                        (used_val, reset_val, fam_usd, now_ms, pk, bucket),
+                    )
+
     def save_report(self, member: dict[str, Any], payload: dict[str, Any]) -> None:
         now_iso = utc_now_iso()
         now_ms = int(time.time() * 1000)
@@ -346,6 +664,7 @@ class Store:
         m_month = models_by_window.get("month") if isinstance(models_by_window.get("month"), list) else []
 
         quota_pools = payload.get("quotaPools") if isinstance(payload.get("quotaPools"), list) else []
+        quota_is_stale = bool(payload.get("quotaIsStale"))
         hourly_today = payload.get("hourlyToday") if isinstance(payload.get("hourlyToday"), list) else []
 
         with DB_LOCK, self._connect() as conn:
@@ -439,26 +758,83 @@ class Store:
                     ),
                 )
 
+                # 持久化小时级记录到 hourly_history，跨零点与跨 5h 窗口永不丢失
+                for hb in hourly_today:
+                    hr = str(hb.get("hour") or "")[:5]
+                    if not hr or (report_date == self.start_date and self.start_hour and hr < self.start_hour):
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO hourly_history(
+                            report_date, hour, member_id, device_id,
+                            calls, tokens, cost_usd, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(report_date, hour, member_id, device_id) DO UPDATE SET
+                            calls = excluded.calls,
+                            tokens = excluded.tokens,
+                            cost_usd = excluded.cost_usd,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            report_date,
+                            hr,
+                            member["id"],
+                            device_id,
+                            safe_int(hb.get("calls")),
+                            safe_int(hb.get("tokens")),
+                            round(safe_num(hb.get("costUsd")), 4),
+                            now_iso,
+                        ),
+                    )
+
             if quota_pools:
+                pools_str = json.dumps(quota_pools, ensure_ascii=False)
                 conn.execute(
                     """
-                    INSERT INTO quota_latest(id, member_id, member_name, updated_at, updated_ms, pools_json)
-                    VALUES (1, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        member_id = excluded.member_id,
+                    INSERT INTO quota_observations(
+                        member_id, device_id, member_name, is_stale,
+                        updated_at, updated_ms, pools_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(member_id, device_id) DO UPDATE SET
                         member_name = excluded.member_name,
+                        is_stale = excluded.is_stale,
                         updated_at = excluded.updated_at,
                         updated_ms = excluded.updated_ms,
                         pools_json = excluded.pools_json
                     """,
                     (
                         member["id"],
+                        device_id,
                         member["name"],
+                        1 if quota_is_stale else 0,
                         now_iso,
                         now_ms,
-                        json.dumps(quota_pools, ensure_ascii=False),
+                        pools_str,
                     ),
                 )
+
+                # 非过期读数优先更新主水位（仅当尚无主水位时才接受过期读数兜底）
+                has_latest = conn.execute("SELECT 1 FROM quota_latest WHERE id = 1").fetchone()
+                if (not quota_is_stale) or (not has_latest):
+                    conn.execute(
+                        """
+                        INSERT INTO quota_latest(id, member_id, member_name, updated_at, updated_ms, pools_json)
+                        VALUES (1, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            member_id = excluded.member_id,
+                            member_name = excluded.member_name,
+                            updated_at = excluded.updated_at,
+                            updated_ms = excluded.updated_ms,
+                            pools_json = excluded.pools_json
+                        """,
+                        (member["id"], member["name"], now_iso, now_ms, pools_str),
+                    )
+
+                if not quota_is_stale:
+                    _, conflicted_pools = self._detect_conflicts_in_conn(conn, now_ms)
+                    self._update_calibration_baselines(conn, now_iso, now_ms, quota_pools, conflicted_pools)
 
     def get_dashboard(self, window: str) -> dict[str, Any]:
         if window not in ("today", "week", "month"):
@@ -471,10 +847,34 @@ class Store:
             ).fetchall()
             snaps_rows = conn.execute("SELECT * FROM device_snapshots").fetchall()
             quota_row = conn.execute("SELECT * FROM quota_latest WHERE id = 1").fetchone()
+            quota_conflicts, conflicted_pools = self._detect_conflicts_in_conn(conn, now_ms)
+
+            # 推算客户端本地时区相对 UTC 的小时偏移（优先根据有分小时数据的最近上报推算，默认 +8）
+            tz_offset_hours = 8
+            for s in sorted(snaps_rows, key=lambda r: int(r["last_seen_ms"] or 0), reverse=True):
+                hs = json.loads((s["hourly_today_json"] if "hourly_today_json" in s.keys() else "[]") or "[]")
+                seen_dt = parse_iso_utc(s["last_seen_at"])
+                if hs and seen_dt:
+                    valid_hrs = [int(str(x.get("hour", ""))[:2]) for x in hs if str(x.get("hour", ""))[:2].isdigit()]
+                    if valid_hrs:
+                        max_hr = max(valid_hrs)
+                        diff = (max_hr - seen_dt.hour) % 24
+                        if diff > 12:
+                            diff -= 24
+                        tz_offset_hours = diff
+                        break
+
+            local_today_str = (datetime.now(timezone.utc) + timedelta(hours=tz_offset_hours)).strftime("%Y-%m-%d")
             latest_report_date = max(
-                (str(r["report_date"] or "") for r in snaps_rows if str(r["report_date"] or "") >= self.start_date),
+                [
+                    str(r["report_date"] or "")
+                    for r in snaps_rows
+                    if str(r["report_date"] or "") >= self.start_date
+                ]
+                + ([local_today_str] if local_today_str >= self.start_date else []),
                 default=self.start_date,
             )
+
             try:
                 base_dt = datetime.strptime(latest_report_date, "%Y-%m-%d").date()
             except ValueError:
@@ -483,20 +883,30 @@ class Store:
             win_start_date = max(self.start_date, (base_dt - timedelta(days=days_back)).strftime("%Y-%m-%d"))
 
             window_history_rows = conn.execute(
-                """
-                SELECT * FROM daily_history
-                WHERE report_date >= ? AND report_date <= ?
-                """,
+                "SELECT * FROM daily_history WHERE report_date >= ? AND report_date <= ?",
                 (win_start_date, latest_report_date),
             ).fetchall()
 
             week_cycle_start = max(self.start_date, (base_dt - timedelta(days=6)).strftime("%Y-%m-%d"))
             week_history_rows = conn.execute(
-                """
-                SELECT * FROM daily_history
-                WHERE report_date >= ? AND report_date <= ?
-                """,
+                "SELECT * FROM daily_history WHERE report_date >= ? AND report_date <= ?",
                 (week_cycle_start, latest_report_date),
+            ).fetchall()
+
+            # 读取最近 48 小时持久化的 hourly_history（同时供跨零点 5h 精确切割 + 今日分小时图表使用）
+            two_days_ago = max(self.start_date, (base_dt - timedelta(days=1)).strftime("%Y-%m-%d"))
+            recent_hourly_rows = conn.execute(
+                """
+                SELECT report_date, hour, member_id,
+                       SUM(calls) AS calls,
+                       SUM(tokens) AS tokens,
+                       ROUND(SUM(cost_usd), 4) AS cost_usd
+                FROM hourly_history
+                WHERE report_date >= ? AND report_date <= ?
+                GROUP BY report_date, hour, member_id
+                ORDER BY report_date ASC, hour ASC
+                """,
+                (two_days_ago, latest_report_date),
             ).fetchall()
 
             daily_rows = conn.execute(
@@ -529,6 +939,15 @@ class Store:
                 (self.start_date,),
             ).fetchall()
 
+            # 预读取每个池子的校准整池估值
+            calibrated_cache: dict[tuple[str, str], tuple[float, int, str]] = {}
+            if quota_row:
+                for p_raw in json.loads(quota_row["pools_json"] or "[]"):
+                    pk_c = str(p_raw.get("poolKey") or "")
+                    if pk_c:
+                        calibrated_cache[(pk_c, "5h")] = self._get_calibrated_full_usd(conn, pk_c, "5h")
+                        calibrated_cache[(pk_c, "weekly")] = self._get_calibrated_full_usd(conn, pk_c, "weekly")
+
         snaps_by_member: dict[str, list[sqlite3.Row]] = {}
         for r in snaps_rows:
             snaps_by_member.setdefault(r["member_id"], []).append(r)
@@ -536,6 +955,8 @@ class Store:
         history_by_member: dict[str, list[sqlite3.Row]] = {}
         for r in window_history_rows:
             history_by_member.setdefault(r["member_id"], []).append(r)
+
+        member_name_map = {m["id"]: m["name"] for m in members_rows}
 
         family_totals = {
             "calls": 0,
@@ -550,10 +971,7 @@ class Store:
         }
         global_models: dict[str, dict[str, Any]] = {}
         member_items: list[dict[str, Any]] = []
-        pool_5h_cost_sum: dict[str, float] = {}
-        pool_weekly_cost_sum: dict[str, float] = {}
         pool_member_cycles: dict[str, dict[str, dict[str, Any]]] = {}
-        hourly_buckets: dict[str, dict[str, Any]] = {}
 
         for m in members_rows:
             mid = m["id"]
@@ -621,14 +1039,6 @@ class Store:
                 for qp in json.loads(s["quota_pools_json"] or "[]"):
                     pk = str(qp.get("poolKey") or "")
                     if pk:
-                        c5_cost = safe_num(qp.get("cycle5hCostUsd"))
-                        cw_cost = safe_num(qp.get("cycleWeeklyCostUsd"))
-                        c5_tok = safe_int(qp.get("cycle5hTokens"))
-                        cw_tok = safe_int(qp.get("cycleWeeklyTokens"))
-                        c5_calls = safe_int(qp.get("cycle5hCalls"))
-                        cw_calls = safe_int(qp.get("cycleWeeklyCalls"))
-                        pool_5h_cost_sum[pk] = pool_5h_cost_sum.get(pk, 0.0) + c5_cost
-                        pool_weekly_cost_sum[pk] = pool_weekly_cost_sum.get(pk, 0.0) + cw_cost
                         pm = pool_member_cycles.setdefault(pk, {}).setdefault(
                             mid,
                             {
@@ -642,38 +1052,12 @@ class Store:
                                 "cycleWeeklyCostUsd": 0.0,
                             },
                         )
-                        pm["cycle5hCalls"] += c5_calls
-                        pm["cycle5hTokens"] += c5_tok
-                        pm["cycle5hCostUsd"] += c5_cost
-                        pm["cycleWeeklyCalls"] += cw_calls
-                        pm["cycleWeeklyTokens"] += cw_tok
-                        pm["cycleWeeklyCostUsd"] += cw_cost
-
-                if latest_report_date and str(s["report_date"] or "") == latest_report_date:
-                    raw_hourly = s["hourly_today_json"] if "hourly_today_json" in s.keys() else "[]"
-                    for hb in json.loads(raw_hourly or "[]"):
-                        hr = str(hb.get("hour") or "")
-                        if not hr:
-                            continue
-                        if latest_report_date == self.start_date and self.start_hour and hr < self.start_hour:
-                            continue
-                        bucket = hourly_buckets.setdefault(
-                            hr,
-                            {"hour": hr, "calls": 0, "tokens": 0, "costUsd": 0.0, "members": {}},
-                        )
-                        h_calls = safe_int(hb.get("calls"))
-                        h_tok = safe_int(hb.get("tokens"))
-                        h_cost = safe_num(hb.get("costUsd"))
-                        bucket["calls"] += h_calls
-                        bucket["tokens"] += h_tok
-                        bucket["costUsd"] += h_cost
-                        mb = bucket["members"].setdefault(
-                            mid,
-                            {"memberId": mid, "memberName": m["name"], "calls": 0, "tokens": 0, "costUsd": 0.0},
-                        )
-                        mb["calls"] += h_calls
-                        mb["tokens"] += h_tok
-                        mb["costUsd"] += h_cost
+                        pm["cycle5hCalls"] += safe_int(qp.get("cycle5hCalls"))
+                        pm["cycle5hTokens"] += safe_int(qp.get("cycle5hTokens"))
+                        pm["cycle5hCostUsd"] += safe_num(qp.get("cycle5hCostUsd"))
+                        pm["cycleWeeklyCalls"] += safe_int(qp.get("cycleWeeklyCalls"))
+                        pm["cycleWeeklyTokens"] += safe_int(qp.get("cycleWeeklyTokens"))
+                        pm["cycleWeeklyCostUsd"] += safe_num(qp.get("cycleWeeklyCostUsd"))
 
                 devices.append(
                     {
@@ -704,10 +1088,7 @@ class Store:
                 status = "offline"
 
             sorted_m_models = sorted(
-                (
-                    {**v, "costUsd": round(v["costUsd"], 4)}
-                    for v in m_models.values()
-                ),
+                ({**v, "costUsd": round(v["costUsd"], 4)} for v in m_models.values()),
                 key=lambda x: (x["costUsd"], x["totalTokens"]),
                 reverse=True,
             )
@@ -727,7 +1108,6 @@ class Store:
 
         family_totals["costUsd"] = round(family_totals["costUsd"], 4)
         family_totals["savedCostUsd"] = round(family_totals["savedCostUsd"], 4)
-
         member_items.sort(key=lambda x: (x["metrics"]["costUsd"], x["metrics"]["totalTokens"]), reverse=True)
         sorted_global_models = sorted(
             ({**v, "costUsd": round(v["costUsd"], 4)} for v in global_models.values()),
@@ -735,15 +1115,58 @@ class Store:
             reverse=True,
         )
 
+        # 构建分小时视图（优先取最新有记录的一天；刚过零点暂无今日小时时也平滑展示今日）
+        hourly_dates_with_data = sorted({str(r["report_date"]) for r in recent_hourly_rows})
+        display_hourly_date = latest_report_date if latest_report_date in hourly_dates_with_data else (
+            hourly_dates_with_data[-1] if hourly_dates_with_data else latest_report_date
+        )
+        hourly_buckets: dict[str, dict[str, Any]] = {}
+        for r in recent_hourly_rows:
+            if str(r["report_date"]) != display_hourly_date:
+                continue
+            hr = str(r["hour"])
+            mid_r = str(r["member_id"])
+            bucket = hourly_buckets.setdefault(
+                hr, {"hour": hr, "calls": 0, "tokens": 0, "costUsd": 0.0, "members": {}}
+            )
+            h_calls = safe_int(r["calls"])
+            h_tok = safe_int(r["tokens"])
+            h_cost = safe_num(r["cost_usd"])
+            bucket["calls"] += h_calls
+            bucket["tokens"] += h_tok
+            bucket["costUsd"] += h_cost
+            mb = bucket["members"].setdefault(
+                mid_r, {"memberId": mid_r, "memberName": member_name_map.get(mid_r, mid_r), "calls": 0, "tokens": 0, "costUsd": 0.0}
+            )
+            mb["calls"] += h_calls
+            mb["tokens"] += h_tok
+            mb["costUsd"] += h_cost
+
+        # 构建每个池子的成员真实占比 + 未归因缺口核算 + 异常告警
         quota_info = None
         member_quota_usage: dict[str, list[dict[str, Any]]] = {}
+        anomalies: list[dict[str, Any]] = []
+
+        for cf in quota_conflicts:
+            anomalies.append(
+                {
+                    "type": "quota_conflict",
+                    "severity": "danger",
+                    "poolKey": cf["poolKey"],
+                    "title": f"{cf['poolLabel']} 读数冲突（差 {cf['diffPct']}%）",
+                    "detail": cf["summary"],
+                }
+            )
+
+        unreported_members = [m["name"] for m in member_items if m["status"] == "never"]
+        offline_members = [m["name"] for m in member_items if m["status"] == "offline"]
+
         if quota_row:
             pools = json.loads(quota_row["pools_json"] or "[]")
-            member_name_map = {m["id"]: m["name"] for m in members_rows}
 
-            # 按成员从近 7 天 (>= start_date) 历史模型统计兜底每个池子的周费用（补全未自带 quotaPools 的客户端如 agy acp）
+            # 按成员从近 7 天历史模型汇总兜底各池费用比例
             fallback_week_by_pool: dict[str, dict[str, float]] = {}
-            fallback_today_pool_ratio: dict[str, dict[str, float]] = {}
+            fallback_recent_pool_ratio: dict[str, dict[str, float]] = {}
             for r in week_history_rows:
                 mid_r = r["member_id"]
                 raw_mods = r["models_json"] if "models_json" in r.keys() else "[]"
@@ -754,55 +1177,32 @@ class Store:
                         continue
                     fallback_week_by_pool.setdefault(pk_inf, {})
                     fallback_week_by_pool[pk_inf][mid_r] = fallback_week_by_pool[pk_inf].get(mid_r, 0.0) + c_val
-                    if str(r["report_date"] or "") == latest_report_date:
-                        fallback_today_pool_ratio.setdefault(mid_r, {})
-                        fallback_today_pool_ratio[mid_r][pk_inf] = fallback_today_pool_ratio[mid_r].get(pk_inf, 0.0) + c_val
+                    if str(r["report_date"] or "") >= two_days_ago:
+                        fallback_recent_pool_ratio.setdefault(mid_r, {})
+                        fallback_recent_pool_ratio[mid_r][pk_inf] = fallback_recent_pool_ratio[mid_r].get(pk_inf, 0.0) + c_val
 
-            # 动态估算客户端本地时区相对 UTC 的小时偏移（优先根据有分小时数据的最近一次上报推算，默认 +8）
-            tz_offset_hours = 8
-            for s in snaps_rows:
-                if str(s["report_date"] or "") == latest_report_date:
-                    hs = json.loads((s["hourly_today_json"] if "hourly_today_json" in s.keys() else "[]") or "[]")
-                    seen_dt = parse_iso_utc(s["last_seen_at"])
-                    if hs and seen_dt:
-                        max_hr = max(int(str(x.get("hour", "00"))[:2]) for x in hs if str(x.get("hour", ""))[:2].isdigit())
-                        diff = (max_hr - seen_dt.hour) % 24
-                        if diff > 12:
-                            diff -= 24
-                        tz_offset_hours = diff
-                        break
-
-            # 按成员统计今日各小时的费用，用于兜底 5h 窗口消耗
-            member_hourly_today: dict[str, dict[str, float]] = {}
-            for s in snaps_rows:
-                if str(s["report_date"] or "") != latest_report_date:
-                    continue
-                mid_s = s["member_id"]
-                raw_h = s["hourly_today_json"] if "hourly_today_json" in s.keys() else "[]"
-                for hb in json.loads(raw_h or "[]"):
-                    hr = str(hb.get("hour") or "")
-                    if not hr or (latest_report_date == self.start_date and self.start_hour and hr < self.start_hour):
-                        continue
-                    member_hourly_today.setdefault(mid_s, {})
-                    member_hourly_today[mid_s][hr] = member_hourly_today[mid_s].get(hr, 0.0) + safe_num(hb.get("costUsd"))
-
-            # 合并每个活跃成员在该池子的 5h / 周费用（优先客户端原生上报，缺失时自动用服务端记录兜底；跨 5h 重置自动忽略离线旧缓存）
             for p in pools:
                 pk = str(p.get("poolKey") or "")
                 plabel = str(p.get("poolLabel") or pk)
                 used_5h_pct = max(0.0, min(100.0, safe_num(p.get("usedPct"), 100.0 - safe_num(p.get("remainingPct"), 100.0))))
                 used_week_pct = max(0.0, min(100.0, safe_num(p.get("weeklyUsedPct"), 100.0 - safe_num(p.get("weeklyRemainingPct"), 100.0))))
 
-                # 推算该池当前 5h 窗口起点（UTC 与本地小时字符串）
+                # 精确推算当前 5h 窗口起点 (UTC 与本地 (date, hour) 元组，支持跨零点！)
                 reset_dt = parse_iso_utc(p.get("resetTime"))
                 c5_start_utc = (reset_dt - timedelta(hours=5)) if reset_dt else None
-                c5_start_hour_str = None
+                c5_start_key: tuple[str, str] | None = None
                 if reset_dt:
                     start_local = reset_dt - timedelta(hours=5) + timedelta(hours=tz_offset_hours)
-                    if start_local.strftime("%Y-%m-%d") == latest_report_date:
-                        c5_start_hour_str = f"{start_local.hour:02d}:00"
-                    elif start_local.strftime("%Y-%m-%d") < latest_report_date:
-                        c5_start_hour_str = "00:00"
+                    c5_start_key = (start_local.strftime("%Y-%m-%d"), f"{start_local.hour:02d}:00")
+
+                # 从持久化 hourly_history 精确切出当前跨零点 5h 窗口内每位成员的费用
+                hourly_5h_by_member: dict[str, float] = {}
+                if c5_start_key:
+                    for hr_row in recent_hourly_rows:
+                        rk = (str(hr_row["report_date"]), str(hr_row["hour"]))
+                        if rk >= c5_start_key:
+                            mid_h = str(hr_row["member_id"])
+                            hourly_5h_by_member[mid_h] = hourly_5h_by_member.get(mid_h, 0.0) + safe_num(hr_row["cost_usd"])
 
                 pool_entries = dict(pool_member_cycles.get(pk, {}))
                 for m_row in members_rows:
@@ -811,7 +1211,6 @@ class Store:
                     cur_5h = safe_num(existing.get("cycle5hCostUsd")) if existing else 0.0
                     cur_wk = safe_num(existing.get("cycleWeeklyCostUsd")) if existing else 0.0
 
-                    # 若成员最后上报时间早于当前 5h 窗口起点，说明其 5h 缓存已过期（上一轮周期），本轮 5h 归零
                     m_last_seen_dt = None
                     for s_m in snaps_by_member.get(mid_m, []):
                         dt_s = parse_iso_utc(s_m["last_seen_at"])
@@ -821,18 +1220,19 @@ class Store:
                     if stale_5h:
                         cur_5h = 0.0
 
-                    fb_wk = fallback_week_by_pool.get(pk, {}).get(mid_m, 0.0)
+                    # 用持久化 hourly_history 补全跨零点 / 无 quotaPools 成员（如 m3、跨午夜 m5）
                     fb_5h = 0.0
-                    if not stale_5h and cur_5h <= 0 and c5_start_hour_str is not None and mid_m in member_hourly_today:
-                        today_pool_costs = fallback_today_pool_ratio.get(mid_m, {})
-                        today_sum = sum(today_pool_costs.values())
-                        pool_share_today = (today_pool_costs.get(pk, 0.0) / today_sum) if today_sum > 0 else 0.0
-                        if pool_share_today > 0:
-                            hr_sum = sum(v for h_k, v in member_hourly_today[mid_m].items() if h_k >= c5_start_hour_str)
-                            fb_5h = hr_sum * pool_share_today
+                    if not stale_5h and mid_m in hourly_5h_by_member:
+                        recent_pools = fallback_recent_pool_ratio.get(mid_m, {})
+                        recent_sum = sum(recent_pools.values())
+                        share_p = (recent_pools.get(pk, 0.0) / recent_sum) if recent_sum > 0 else (1.0 if pk == "Gemini" else 0.0)
+                        fb_5h = hourly_5h_by_member[mid_m] * share_p
 
+                    fb_wk = fallback_week_by_pool.get(pk, {}).get(mid_m, 0.0)
+                    # 若客户端有新鲜原生 5h 值优先取较大/原生值（防跨零点客户端归零或漏算）
                     eff_5h = 0.0 if stale_5h else (cur_5h if cur_5h > 0 else fb_5h)
                     eff_wk = cur_wk if cur_wk > 0 else fb_wk
+
                     if eff_5h > 0 or eff_wk > 0:
                         if not existing:
                             existing = {
@@ -844,49 +1244,64 @@ class Store:
                                 "cycleWeeklyCalls": 0,
                                 "cycleWeeklyTokens": 0,
                                 "cycleWeeklyCostUsd": 0.0,
-                                "estimated": True,
                             }
                             pool_entries[mid_m] = existing
                         else:
                             existing = {**existing}
                             pool_entries[mid_m] = existing
+                        existing["cycle5hCostUsd"] = eff_5h
+                        existing["cycleWeeklyCostUsd"] = eff_wk
                         if stale_5h:
-                            existing["cycle5hCostUsd"] = 0.0
                             existing["cycle5hCalls"] = 0
                             existing["cycle5hTokens"] = 0
-                        elif cur_5h <= 0 and fb_5h > 0:
-                            existing["cycle5hCostUsd"] = fb_5h
-                            existing["estimated5h"] = True
-                        if cur_wk <= 0 and fb_wk > 0:
-                            existing["cycleWeeklyCostUsd"] = fb_wk
-                            existing["estimatedWeekly"] = True
                     elif existing and stale_5h:
-                        existing = {**existing, "cycle5hCostUsd": 0.0, "cycle5hCalls": 0, "cycle5hTokens": 0}
-                        pool_entries[mid_m] = existing
+                        pool_entries[mid_m] = {**existing, "cycle5hCostUsd": 0.0, "cycle5hCalls": 0, "cycle5hTokens": 0}
 
                 sum_5h = sum(safe_num(x.get("cycle5hCostUsd")) for x in pool_entries.values())
                 sum_wk = sum(safe_num(x.get("cycleWeeklyCostUsd")) for x in pool_entries.values())
                 p["familyReported5hCostUsd"] = round(sum_5h, 4)
                 p["familyReportedWeeklyCostUsd"] = round(sum_wk, 4)
 
+                full_5h_usd, cal_5h_n, cal_5h_src = calibrated_cache.get(
+                    (pk, "5h"), (self.pool_estimates.get(pk, {}).get("5h", 200.0), 0, "reference")
+                )
+                full_wk_usd, cal_wk_n, cal_wk_src = calibrated_cache.get(
+                    (pk, "weekly"), (self.pool_estimates.get(pk, {}).get("weekly", 1000.0), 0, "reference")
+                )
+                p["calibration"] = {
+                    "full5hUsd": full_5h_usd,
+                    "samples5h": cal_5h_n,
+                    "source5h": cal_5h_src,
+                    "fullWeeklyUsd": full_wk_usd,
+                    "samplesWeekly": cal_wk_n,
+                    "sourceWeekly": cal_wk_src,
+                    "hasConflict": pk in conflicted_pools,
+                }
+
+                # 按校准整池容量计算每位成员的真实占比：只向下收敛至官方已用%，绝不向上甩锅！
+                raw_sum_5h_pct = (sum_5h / full_5h_usd * 100.0) if full_5h_usd > 0 else 0.0
+                raw_sum_wk_pct = (sum_wk / full_wk_usd * 100.0) if full_wk_usd > 0 else 0.0
+                scale_5h = min(1.0, (used_5h_pct / raw_sum_5h_pct)) if raw_sum_5h_pct > 0 else 1.0
+                scale_wk = min(1.0, (used_week_pct / raw_sum_wk_pct)) if raw_sum_wk_pct > 0 else 1.0
+
                 m_list = []
+                attributed_5h_pct = 0.0
+                attributed_wk_pct = 0.0
                 for x in pool_entries.values():
                     c5 = safe_num(x.get("cycle5hCostUsd"))
                     cw = safe_num(x.get("cycleWeeklyCostUsd"))
                     if c5 <= 0 and cw <= 0:
                         continue
-                    share_5h = (c5 / sum_5h) if sum_5h > 0 else 0.0
-                    share_wk = (cw / sum_wk) if sum_wk > 0 else 0.0
-                    pct_5h = round(used_5h_pct * share_5h, 1) if p.get("has5h") else 0.0
-                    pct_wk = round(used_week_pct * share_wk, 1) if p.get("hasWeekly") else 0.0
+                    pct_5h = round((c5 / full_5h_usd * 100.0) * scale_5h, 1) if (p.get("has5h") and full_5h_usd > 0) else 0.0
+                    pct_wk = round((cw / full_wk_usd * 100.0) * scale_wk, 1) if (p.get("hasWeekly") and full_wk_usd > 0) else 0.0
+                    attributed_5h_pct += pct_5h
+                    attributed_wk_pct += pct_wk
                     item_out = {
                         **x,
                         "cycle5hCostUsd": round(c5, 4),
                         "cycleWeeklyCostUsd": round(cw, 4),
                         "cycle5hPoolPct": pct_5h,
                         "cycleWeeklyPoolPct": pct_wk,
-                        "cycle5hSharePct": round(share_5h * 100.0, 1),
-                        "cycleWeeklySharePct": round(share_wk * 100.0, 1),
                     }
                     m_list.append(item_out)
                     member_quota_usage.setdefault(x["memberId"], []).append(
@@ -900,8 +1315,46 @@ class Store:
                         }
                     )
 
+                unattr_5h_pct = round(max(0.0, used_5h_pct - attributed_5h_pct), 1) if p.get("has5h") else 0.0
+                unattr_wk_pct = round(max(0.0, used_week_pct - attributed_wk_pct), 1) if p.get("hasWeekly") else 0.0
+                gap_5h_usd = round(full_5h_usd * (unattr_5h_pct / 100.0), 2)
+                gap_wk_usd = round(full_wk_usd * (unattr_wk_pct / 100.0), 2)
+                p["unattributed5hPct"] = unattr_5h_pct
+                p["unattributedWeeklyPct"] = unattr_wk_pct
+                p["gap5hUsd"] = gap_5h_usd
+                p["gapWeeklyUsd"] = gap_wk_usd
+
+                # 缺口异常预警评估（门控：缺口 >= $5 且占已用比例 >= 30%，或官方掉血 >= 3% 但零上报）
+                suspects = []
+                if unreported_members:
+                    suspects.append("未接入：" + "、".join(unreported_members))
+                if offline_members:
+                    suspects.append("长时间离线：" + "、".join(offline_members))
+                suspect_hint = f"（重点排查：{'；'.join(suspects)}）" if suspects else ""
+
+                # 若周限已打满且官方未给出 5h resetTime，说明 5h 归零是由周限锁定引起的，不误报 5h 池缺口
+                is_5h_locked_by_weekly = bool(used_week_pct >= 99.5 and not p.get("resetTime"))
+                for b_name, has_b, u_pct, un_pct, g_usd, rep_usd in (
+                    ("5小时池", bool(p.get("has5h")) and not is_5h_locked_by_weekly, used_5h_pct, unattr_5h_pct, gap_5h_usd, sum_5h),
+                    ("周池", bool(p.get("hasWeekly")), used_week_pct, unattr_wk_pct, gap_wk_usd, sum_wk),
+                ):
+                    if not has_b or u_pct <= 0:
+                        continue
+                    gap_ratio = un_pct / u_pct
+                    if (g_usd >= GAP_MIN_USD and gap_ratio >= GAP_MIN_RATIO) or (u_pct >= 3.0 and rep_usd <= 0.01):
+                        anomalies.append(
+                            {
+                                "type": "unattributed_gap",
+                                "severity": "warn" if gap_ratio < 0.6 else "danger",
+                                "poolKey": pk,
+                                "title": f"{plabel} {b_name}存在 {un_pct:.1f}% 未归因消耗（约 ${g_usd:.1f}）",
+                                "detail": f"官方已用 {u_pct:.1f}%，已接入成员仅对上 {max(0.0, u_pct - un_pct):.1f}%（${rep_usd:.2f}），存在未上报缺口{suspect_hint}",
+                            }
+                        )
+
                 m_list.sort(key=lambda x: (x["cycleWeeklyPoolPct"], x["cycle5hPoolPct"], x["cycleWeeklyCostUsd"]), reverse=True)
                 p["memberBreakdown"] = m_list
+
             quota_info = {
                 "reportedBy": quota_row["member_name"],
                 "updatedAt": quota_row["updated_at"],
@@ -912,16 +1365,11 @@ class Store:
         for m_item in member_items:
             m_item["quotaUsage"] = member_quota_usage.get(m_item["id"], [])
 
-        unreported_members = [m["name"] for m in member_items if m["status"] == "never"]
         hourly_today_list = []
         for hr in sorted(hourly_buckets.keys()):
             b = hourly_buckets[hr]
             m_entries = sorted(
-                (
-                    {**x, "costUsd": round(x["costUsd"], 4)}
-                    for x in b["members"].values()
-                    if x["calls"] > 0 or x["tokens"] > 0 or x["costUsd"] > 0
-                ),
+                ({**x, "costUsd": round(x["costUsd"], 4)} for x in b["members"].values() if x["calls"] > 0 or x["tokens"] > 0 or x["costUsd"] > 0),
                 key=lambda x: (x["costUsd"], x["tokens"]),
                 reverse=True,
             )
@@ -959,10 +1407,12 @@ class Store:
             "onlineCount": sum(1 for x in member_items if x["status"] == "online"),
             "memberCount": len(member_items),
             "unreportedMembers": unreported_members,
+            "anomalies": anomalies,
+            "quotaConflicts": quota_conflicts,
             "members": member_items,
             "models": sorted_global_models,
             "quota": quota_info,
-            "hourlyDate": latest_report_date,
+            "hourlyDate": display_hourly_date,
             "hourlyToday": hourly_today_list,
             "dailyTrend": daily_trend,
             "dailyTrendByMember": daily_by_member,
@@ -1095,6 +1545,7 @@ def create_handler(store: Store, cfg: dict[str, Any]):
                     return
                 payload = self._read_json()
                 if payload is None:
+                    self.close_connection = True
                     self._send_json(400, {"error": "invalid_json_body"})
                     return
                 store.save_report(member, payload)
@@ -1137,7 +1588,8 @@ def main() -> None:
         cfg["dbPath"],
         cfg.get("members") or [],
         cfg.get("startDate") or "2026-12-06",
-        cfg.get("startHour") or "06:00",
+        cfg.get("startHour") or "00:00",
+        cfg.get("poolEstimates") or {},
     )
     host = str(cfg["host"])
     port = int(cfg["port"])
