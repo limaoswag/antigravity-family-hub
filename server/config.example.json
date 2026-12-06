@@ -1,0 +1,15 @@
+{
+  "host": "127.0.0.1",
+  "port": 7870,
+  "dbPath": "/opt/agy-family-hub/data/family-monitor.db",
+  "dashboardPassword": "CHANGE_ME_STRONG_PASSWORD",
+  "sessionSecret": "",
+  "members": [
+    { "id": "m1", "name": "成员1（管理员）", "token": "TOKEN_M1" },
+    { "id": "m2", "name": "成员2", "token": "TOKEN_M2" },
+    { "id": "m3", "name": "成员3", "token": "TOKEN_M3" },
+    { "id": "m4", "name": "成员4", "token": "TOKEN_M4" },
+    { "id": "m5", "name": "成员5", "token": "TOKEN_M5" },
+    { "id": "m6", "name": "成员6", "token": "TOKEN_M6" }
+  ]
+}

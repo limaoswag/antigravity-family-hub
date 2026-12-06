@@ -1,0 +1,13 @@
+{
+  "serverUrl": "https://monitor.example.com",
+  "dashboardPassword": "CHANGE_ME_STRONG_PASSWORD",
+  "sessionSecret": "",
+  "intervalSec": 300,
+  "members": [
+    { "id": "m1", "name": "成员1（管理员）", "token": "fam_replace_with_random_token_1" },
+    { "id": "m2", "name": "成员2", "token": "fam_replace_with_random_token_2" },
+    { "id": "m3", "name": "成员3", "token": "fam_replace_with_random_token_3" },
+    { "id": "m4", "name": "成员4", "token": "fam_replace_with_random_token_4" },
+    { "id": "m5", "name": "成员5", "token": "fam_replace_with_random_token_5" }
+  ]
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Antigravity Family Usage Hub
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/agy-family-hub
+ExecStart=/usr/bin/python3 /opt/agy-family-hub/app.py
+Restart=always
+RestartSec=3
+Environment=FAMILY_HUB_CONFIG=/opt/agy-family-hub/config.json
+
+[Install]
+WantedBy=multi-user.target

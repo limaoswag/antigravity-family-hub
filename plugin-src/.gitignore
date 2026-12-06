@@ -1,0 +1,14 @@
+.data/
+node_modules/
+plan/
+/dist/
+usage-monitor.zip
+*.log
+*.dpapi
+.account-test-*
+.DS_Store
+Thumbs.db
+docs/
+.agents/
+host-i18n/README.md
+host-i18n/.tmp-*.json

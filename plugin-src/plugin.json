@@ -1,0 +1,12 @@
+{
+  "name": "usage-monitor",
+  "displayName": "Usage & Speed Monitor",
+  "version": "1.5.9",
+  "description": "Monitor live generation speed, TTFT, context window usage, quota pools, and historical consumption.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Usage Monitor panel",
+    "Show token consumption for the current session",
+    "View today's and this week's model usage breakdown"
+  ]
+}

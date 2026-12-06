@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "serverUrl": "https://monitor.example.com",
+  "memberName": "成员昵称",
+  "memberToken": "REPLACE_WITH_MEMBER_TOKEN",
+  "intervalSec": 300,
+  "deviceLabel": "",
+  "extraAppDataDirs": []
+}

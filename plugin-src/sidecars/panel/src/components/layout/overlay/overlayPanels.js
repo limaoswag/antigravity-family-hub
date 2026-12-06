@@ -1,0 +1,544 @@
+/**
+ * @fileoverview Hover, multi-session and lazy App panels with owned open state.
+ */
+
+import { createDisposableScope } from '../../../core/disposableScope.js';
+import { App } from '../../../App.js';
+import { h, patchAttr, patchClasses, patchText } from '../../../core/domPatch.js';
+import { t } from '../../../i18n/index.js';
+import { createSvgIcon } from '../../../icons/SvgIcon.js';
+import { LiveActivityWidget } from '../../widgets/LiveActivityWidget.js';
+import { createDynamicWidgetHost } from '../../../registries/widgetRegistry.js';
+import { DEFAULT_HOVER_MODULES as DEFAULT_CLIENT_HOVER_MODULES, normalizeHoverModules as normalizeClientHoverModules, normalizePluginUpdateMode as normalizeClientUpdateMode } from '../../../../shared/settings-normalization.mjs';
+import { resolveOverlayCtxInspectorAgentId } from '../../../domain/telemetrySelectors.js';
+import { fetchTelemetry, setOverlayStepsDemand } from '../../../store/telemetryActions.js';
+import { telemetryStore } from '../../../store/telemetryState.js';
+import { uiStore } from '../../../store/uiStore.js';
+
+export function createOverlayPanels({ capsuleBtn, multiBtn, topbarUpdateBtn, carryOverPointer, isDisposed, positionFloatingElements, renderCapsuleTelemetry, inspectSessionInMonitor }) {
+  const scope = createDisposableScope('OverlayPanels');
+  const layoutFrames = new Set();
+  let popoverOpen = false;
+  let tooltipOpen = false;
+  let multiOpen = false;
+  let multiPinned = false;
+  let hoverLeaveTimer = null;
+  let multiLeaveTimer = null;
+  let hasPointerCoords = Boolean(
+    carryOverPointer &&
+      Number.isFinite(carryOverPointer.x) &&
+      Number.isFinite(carryOverPointer.y)
+  );
+  let lastPointerX = hasPointerCoords ? carryOverPointer.x : -1;
+  let lastPointerY = hasPointerCoords ? carryOverPointer.y : -1;
+  function recordPointerCoords(e) {
+    if (e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+      hasPointerCoords = true;
+    }
+  }
+
+  function isPointerStillInCapsule() {
+    if (!hasPointerCoords || document.hidden || !capsuleBtn.getBoundingClientRect) {
+      return false;
+    }
+    const r = capsuleBtn.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    let rightBound = r.right;
+    if (!topbarUpdateBtn.hasAttribute('hidden') && topbarUpdateBtn.getBoundingClientRect) {
+      const ur = topbarUpdateBtn.getBoundingClientRect();
+      if (ur.width > 0 && ur.height > 0) {
+        rightBound = Math.max(rightBound, ur.right);
+      }
+    }
+    return (
+      lastPointerX >= r.left - 1 &&
+      lastPointerX <= rightBound + 1 &&
+      lastPointerY >= r.top - 1 &&
+      lastPointerY <= r.bottom + 1
+    );
+  }
+
+  function isPointerInMultiZone() {
+    if (!hasPointerCoords || document.hidden || multiBtn.hasAttribute('hidden')) {
+      return false;
+    }
+    const bridgePad = multiOpen ? 12 : 1;
+    if (multiBtn.getBoundingClientRect) {
+      const mr = multiBtn.getBoundingClientRect();
+      if (
+        mr.width > 0 &&
+        mr.height > 0 &&
+        lastPointerX >= mr.left - 1 &&
+        lastPointerX <= mr.right + 1 &&
+        lastPointerY >= mr.top - bridgePad &&
+        lastPointerY <= mr.bottom + bridgePad
+      ) {
+        return true;
+      }
+    }
+    if (multiOpen && multiPanelEl.getBoundingClientRect) {
+      const pr = multiPanelEl.getBoundingClientRect();
+      if (
+        pr.width > 0 &&
+        pr.height > 0 &&
+        lastPointerX >= pr.left - 1 &&
+        lastPointerX <= pr.right + 1 &&
+        lastPointerY >= pr.top - 8 &&
+        lastPointerY <= pr.bottom + 12
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function scheduleMultiHoverClose() {
+    if (multiLeaveTimer) {
+      clearTimeout(multiLeaveTimer);
+    }
+    multiLeaveTimer = setTimeout(() => {
+      multiLeaveTimer = null;
+      if (isDisposed() || multiPinned || !multiOpen) return;
+      const nativeHover = Boolean(
+        multiBtn.matches?.(':hover') || multiPanelEl.matches?.(':hover')
+      );
+      if (nativeHover || isPointerInMultiZone()) {
+        return;
+      }
+      setMultiOpen(false);
+    }, 90);
+  }
+
+  // 悬停全景概览浮层（完全解耦至 widgetRegistry，由 hoverModules 动态驱动 0..4 个独立组件，零硬编码）
+  const hoverUpdateVerText = h('span', { text: t('capsule.hoverNewVerGeneric') });
+  const hoverUpdateHintText = h('span', {
+    className: 'wm-hover-update-hint',
+    text: t('capsule.hoverUpdateHintTopbarGeneric'),
+  });
+  const hoverUpdateBar = h(
+    'div',
+    {
+      className: 'wm-hover-update-bar',
+      hidden: true,
+    },
+    [
+      h('span', { className: 'wm-hover-update-left' }, [
+        createSvgIcon('arrow-down', { size: 11 }),
+        hoverUpdateVerText,
+      ]),
+      hoverUpdateHintText,
+    ]
+  );
+
+  const hoverWidgetsContainer = h('div', { className: 'wm-hover-widgets' });
+  const hoverWidgetHost = createDynamicWidgetHost({
+    containerEl: hoverWidgetsContainer,
+    mode: 'hover',
+    isVisibleFn: () => Boolean(tooltipOpen && !isDisposed()),
+    initialModuleKeys: DEFAULT_CLIENT_HOVER_MODULES,
+    getCtxAgentId: () =>
+      resolveOverlayCtxInspectorAgentId(
+        telemetryStore.getState().telemetry,
+        uiStore.getState().ctxInspectorAgentId
+      ),
+  });
+
+  const hoverTipEl = h(
+    'div',
+    {
+      className: 'wm-hover-tip',
+      hidden: true,
+    },
+    [hoverUpdateBar, hoverWidgetsContainer]
+  );
+
+  // 左侧多会话实时看板浮层（受控复用 LiveActivityWidget，保持零硬编码与同一套计时器状态机）
+  const multiPinBadge = h('span', {
+    className: 'wm-pin-badge',
+    hidden: true,
+    text: t('multi.pinned'),
+  });
+  const multiRunningMetaEl = h('span', {
+    className: 'panel-meta text-mono',
+    text: t('multi.loading'),
+  });
+  const multiEmptyTextEl = h('span', { text: t('multi.empty') });
+  const multiEmptyEl = h('div', { className: 'wm-multi-empty' }, [
+    h('span', { className: 'wm-multi-empty-left' }, [
+      h('span', { className: 'wm-idle-dot' }),
+      multiEmptyTextEl,
+    ]),
+  ]);
+  const multiRunningWidget = LiveActivityWidget({
+    defaultExpandRunningSubs: true,
+    showSessionExtras: true,
+    isVisibleFn: () => Boolean(multiOpen && !document.hidden && !isDisposed()),
+    onSelectSession: inspectSessionInMonitor,
+    onLayoutChange: () => {
+      if (multiOpen) {
+        patchClasses(multiPanelEl, { 'is-instant': true });
+        positionFloatingElements();
+      }
+    },
+  });
+
+  const multiTitleTextEl = h('span', { text: t('multi.title') });
+  const multiHeaderEl = h('div', { className: 'panel-header wm-multi-header' }, [
+    h('span', { className: 'panel-title' }, [
+      createSvgIcon('pulse', { size: 13 }),
+      multiTitleTextEl,
+      multiPinBadge,
+    ]),
+    multiRunningMetaEl,
+  ]);
+
+  const multiPanelEl = h(
+    'div',
+    {
+      className: 'wm-multi-panel',
+      role: 'dialog',
+      'aria-label': t('multi.ariaDialog'),
+      hidden: true,
+      onMouseenter: (e) => {
+        recordPointerCoords(e);
+        if (multiLeaveTimer) {
+          clearTimeout(multiLeaveTimer);
+          multiLeaveTimer = null;
+        }
+      },
+      onMouseleave: (e) => {
+        recordPointerCoords(e);
+        if (!multiPinned) {
+          scheduleMultiHoverClose();
+        }
+      },
+    },
+    [multiHeaderEl, multiEmptyEl, multiRunningWidget.el]
+  );
+
+  // 完整四标签悬浮容器（首次打开主弹窗时按需懒挂载 App，彻底消除宿主窗口冷启动开销）
+  uiStore.setState({ monitorVisible: false });
+  let appInstance = null;
+  const popoverEl = h(
+    'div',
+    {
+      className: 'wm-popover-panel',
+      role: 'dialog',
+      'aria-label': t('capsule.ariaMonitor'),
+      hidden: true,
+    },
+    []
+  );
+
+  let popoverLayoutMicrotaskPending = false;
+  function schedulePopoverLayoutSync() {
+    if (isDisposed() || !popoverOpen || popoverLayoutMicrotaskPending) return;
+    popoverLayoutMicrotaskPending = true;
+    const run = () => {
+      popoverLayoutMicrotaskPending = false;
+      if (isDisposed() || !popoverOpen) return;
+      positionFloatingElements();
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(run);
+    } else {
+      Promise.resolve().then(run);
+    }
+  }
+
+  function ensureAppMounted() {
+    if (!appInstance) {
+      appInstance = App({
+        onLayoutChange: () => {
+          if (!isDisposed() && popoverOpen) {
+            schedulePopoverLayoutSync();
+          }
+        },
+      });
+      popoverEl.appendChild(appInstance.el);
+    }
+    return appInstance;
+  }
+
+  const onPopoverAnimationEnd = (e) => {
+    if (isDisposed() || !popoverOpen) return;
+    if (e?.target && e.target !== popoverEl) return;
+    positionFloatingElements();
+    refreshActiveViewScrollbars();
+  };
+  popoverEl.addEventListener?.('animationend', onPopoverAnimationEnd);
+
+  function refreshActiveViewScrollbars() {
+    if (!appInstance) return;
+    const activeView = uiStore.getState().activeView;
+    const refs = appInstance.refs;
+    if (activeView === 'overview') {
+      refs?.overviewView?.refs?.viewScrollbar?.refresh();
+    } else if (activeView === 'consumption') {
+      refs?.consumptionView?.refs?.viewScrollbar?.refresh();
+    } else if (activeView === 'steps') {
+      refs?.stepsView?.refs?.refreshStepTableViewport?.();
+      refs?.stepsView?.refs?.stepsScroll?.refresh();
+      refs?.stepsView?.refs?.modelsScroll?.refresh();
+    } else if (activeView === 'settings') {
+      refs?.settingsView?.refs?.viewScrollbar?.refresh();
+    }
+  }
+
+  function queueLayoutSync(refreshScrollbars = false) {
+    if (isDisposed()) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      if (refreshScrollbars) refreshActiveViewScrollbars();
+      return;
+    }
+    let frameId = 0;
+    frameId = requestAnimationFrame(() => {
+      layoutFrames.delete(frameId);
+      if (isDisposed() || (refreshScrollbars && !popoverOpen)) return;
+      positionFloatingElements();
+      if (refreshScrollbars) refreshActiveViewScrollbars();
+    });
+    layoutFrames.add(frameId);
+  }
+
+  function setMultiOpen(nextOpen, { pinned = false, instant = false } = {}) {
+    if (isDisposed()) return;
+    const targetOpen = Boolean(nextOpen);
+    if (targetOpen && multiBtn.hasAttribute('hidden')) {
+      return;
+    }
+    if (targetOpen && multiLeaveTimer) {
+      clearTimeout(multiLeaveTimer);
+      multiLeaveTimer = null;
+    }
+    if (targetOpen) {
+      setTooltipOpen(false);
+      if (pinned && popoverOpen) {
+        setPopoverOpen(false);
+      }
+    }
+    const nextPinned = targetOpen ? Boolean(pinned) : false;
+    const stateChanged = multiOpen !== targetOpen || multiPinned !== nextPinned;
+    multiOpen = targetOpen;
+    multiPinned = nextPinned;
+    patchClasses(multiBtn, { 'is-open': multiOpen && multiPinned });
+    patchAttr(multiBtn, 'aria-expanded', multiOpen ? 'true' : 'false');
+    patchAttr(multiPinBadge, 'hidden', !multiPinned);
+    if (!stateChanged) return;
+    patchClasses(multiPanelEl, { 'is-instant': Boolean(instant && multiOpen) });
+    patchAttr(multiPanelEl, 'hidden', !multiOpen);
+    if (multiOpen) {
+      renderCapsuleTelemetry();
+      multiRunningWidget.refs.resumeTicker();
+      positionFloatingElements();
+      queueLayoutSync();
+    } else {
+      multiRunningWidget.refs.pauseTicker();
+    }
+  }
+
+  function canOpenHoverTooltip() {
+    const curTel = telemetryStore.getState().telemetry;
+    const hoverMods = normalizeClientHoverModules(curTel?.settings?.hoverModules);
+    const curUpdateMode = normalizeClientUpdateMode(
+      curTel?.settings?.pluginUpdateMode,
+      curTel?.settings?.autoUpdatePlugin
+    );
+    const hasUpd = Boolean(curTel?.cloudStatus?.updateAvailable) && curUpdateMode !== 'off';
+    return hoverMods.length > 0 || hasUpd;
+  }
+
+  function setTooltipOpen(nextOpen, { instant = false } = {}) {
+    if (isDisposed()) return;
+    const targetOpen = Boolean(
+      nextOpen && !popoverOpen && !(multiOpen && multiPinned) && canOpenHoverTooltip()
+    );
+    if (targetOpen && hoverLeaveTimer) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+    if (targetOpen && multiOpen && !multiPinned) {
+      setMultiOpen(false);
+    }
+    if (tooltipOpen === targetOpen) return;
+    tooltipOpen = targetOpen;
+    if (!tooltipOpen && hoverLeaveTimer) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+    patchClasses(hoverTipEl, { 'is-instant': Boolean(instant && targetOpen) });
+    patchAttr(hoverTipEl, 'hidden', !tooltipOpen);
+    if (tooltipOpen) {
+      renderHoverWidgets();
+      hoverWidgetHost.resumeTickers();
+      positionFloatingElements();
+      queueLayoutSync();
+    } else {
+      hoverWidgetHost.pauseTickers();
+    }
+  }
+
+  function setPopoverOpen(nextOpen, { instant = false } = {}) {
+    if (isDisposed()) return;
+    const targetOpen = Boolean(nextOpen);
+    if (targetOpen) {
+      setTooltipOpen(false);
+      if (multiOpen) {
+        setMultiOpen(false);
+      }
+    }
+    if (popoverOpen === targetOpen) return;
+    popoverOpen = targetOpen;
+    setOverlayStepsDemand(popoverOpen);
+    if (popoverOpen) {
+      ensureAppMounted();
+      const curTel = telemetryStore.getState().telemetry;
+      if (
+        curTel?.stepsOmitted ||
+        (curTel?.activeConversation && !Array.isArray(curTel.activeConversation.recentSteps))
+      ) {
+        void fetchTelemetry({ force: false });
+      }
+    }
+    patchClasses(capsuleBtn, { 'is-open': popoverOpen });
+    patchClasses(popoverEl, { 'is-instant': Boolean(instant && popoverOpen) });
+    patchAttr(capsuleBtn, 'aria-expanded', popoverOpen ? 'true' : 'false');
+    patchAttr(popoverEl, 'hidden', !popoverOpen);
+    uiStore.setState({ monitorVisible: popoverOpen && !document.hidden }, { sync: true });
+    if (popoverOpen) {
+      positionFloatingElements();
+      queueLayoutSync(true);
+    }
+  }
+
+  function renderMultiRunningPanel(
+    rawRunningList,
+    runningCount,
+    runningSubCount,
+    hostRouteConversationId,
+    runningSwarmCount = 0
+  ) {
+    const isEmpty = runningCount === 0;
+    const wasEmpty = Boolean(multiPanelEl.classList?.contains?.('is-empty'));
+    patchClasses(multiPanelEl, { 'is-empty': isEmpty });
+    patchAttr(multiRunningMetaEl, 'hidden', isEmpty);
+    if (!isEmpty) {
+      const isPureSwarm = runningSubCount > 0 && runningSwarmCount === runningSubCount;
+      patchText(
+        multiRunningMetaEl,
+        runningSubCount > 0
+          ? t(isPureSwarm ? 'multi.metaWithSwarm' : 'multi.metaWithSubs', {
+              main: runningCount,
+              subs: runningSubCount,
+            })
+          : t('multi.metaMainOnly', { main: runningCount })
+      );
+    }
+    patchAttr(multiEmptyEl, 'hidden', !isEmpty);
+    if (!multiOpen || document.hidden) {
+      multiRunningWidget.refs.pauseTicker();
+      return;
+    }
+    multiRunningWidget.refs.update({
+      items: rawRunningList,
+      hostRouteConversationId,
+    });
+    if (wasEmpty !== isEmpty) {
+      positionFloatingElements();
+    }
+  }
+
+  function renderHoverWidgets() {
+    const { telemetry, minuteTick } = telemetryStore.getState();
+    hoverWidgetHost.update({
+      moduleKeys: normalizeClientHoverModules(telemetry?.settings?.hoverModules),
+      data: telemetry,
+      minuteTick: Number(minuteTick || Math.floor(Date.now() / 30000)),
+    });
+  }
+
+  function cancelHoverClose() { if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer); hoverLeaveTimer = null; }
+  function cancelMultiClose() { if (multiLeaveTimer) clearTimeout(multiLeaveTimer); multiLeaveTimer = null; }
+  function scheduleHoverClose() {
+    cancelHoverClose();
+    hoverLeaveTimer = setTimeout(() => {
+      hoverLeaveTimer = null;
+      if (isDisposed() || popoverOpen) return;
+      const nativeHover = Boolean(capsuleBtn.matches?.(':hover') || topbarUpdateBtn.matches?.(':hover'));
+      if (nativeHover || isPointerStillInCapsule()) return;
+      setTooltipOpen(false);
+    }, 40);
+  }
+  function renderLoadingMulti() {
+    patchClasses(multiPanelEl, { 'is-empty': true });
+    patchAttr(multiRunningMetaEl, 'hidden', false);
+    patchText(multiRunningMetaEl, t('multi.loading'));
+    patchAttr(multiEmptyEl, 'hidden', false);
+    multiRunningWidget.refs.stopLiveTicker();
+
+
+  }
+  function updateNotice(showUpdatePrompt, latestVer, isComposerDock) {
+    patchAttr(hoverUpdateBar, 'hidden', !showUpdatePrompt);
+    if (!showUpdatePrompt) return;
+    patchText(
+      hoverUpdateVerText,
+      latestVer
+        ? t('capsule.hoverNewVer', { ver: latestVer })
+        : t('capsule.hoverNewVerGeneric')
+    );
+    patchText(
+      hoverUpdateHintText,
+      latestVer
+        ? isComposerDock
+          ? t('capsule.hoverUpdateHintComposer', { ver: latestVer })
+          : t('capsule.hoverUpdateHintTopbar', { ver: latestVer })
+        : isComposerDock
+          ? t('capsule.hoverUpdateHintComposerGeneric')
+          : t('capsule.hoverUpdateHintTopbarGeneric')
+    );
+
+  }
+  function syncHoverAvailability(keys, showUpdatePrompt) {
+    patchAttr(hoverWidgetsContainer, 'hidden', keys.length === 0);
+    if (keys.length === 0 && !showUpdatePrompt && tooltipOpen) setTooltipOpen(false);
+  }
+  function refreshLocale() {
+    patchAttr(multiPanelEl, 'aria-label', t('multi.ariaDialog'));
+    patchAttr(popoverEl, 'aria-label', t('capsule.ariaMonitor'));
+    patchText(multiPinBadge, t('multi.pinned'));
+    patchText(multiEmptyTextEl, t('multi.empty'));
+    patchText(multiTitleTextEl, t('multi.title'));
+
+  }
+  function stopInteraction() {
+    if (typeof cancelAnimationFrame === 'function') {
+      for (const frameId of layoutFrames) cancelAnimationFrame(frameId);
+    }
+    layoutFrames.clear();
+    cancelHoverClose();
+    cancelMultiClose();
+    multiRunningWidget.refs.stopLiveTicker();
+  }
+
+  scope.add(stopInteraction);
+  scope.add(() => popoverEl.removeEventListener('animationend', onPopoverAnimationEnd));
+  scope.add(() => multiRunningWidget.destroy());
+  scope.add(() => hoverWidgetHost.destroy());
+  scope.add(() => appInstance?.destroy());
+  return {
+    elements: { popoverEl, hoverTipEl, multiPanelEl },
+    get popoverOpen() { return popoverOpen; }, get tooltipOpen() { return tooltipOpen; },
+    get multiOpen() { return multiOpen; }, get multiPinned() { return multiPinned; },
+    setPopoverOpen, setTooltipOpen, setMultiOpen, recordPointerCoords, scheduleMultiHoverClose,
+    isPointerInMultiZone, isPointerStillInCapsule, refreshActiveViewScrollbars, schedulePopoverLayoutSync,
+    renderMultiRunningPanel, renderHoverWidgets, renderLoadingMulti, updateNotice, syncHoverAvailability, refreshLocale,
+    scheduleHoverClose, cancelHoverClose, cancelMultiClose, stopInteraction, queueLayoutSync,
+    clearPointer: () => { hasPointerCoords = false; },
+    getLastPointer: () => hasPointerCoords ? { x: lastPointerX, y: lastPointerY } : null,
+    hasPendingMultiClose: () => Boolean(multiLeaveTimer), pauseMultiTicker: () => multiRunningWidget.refs.pauseTicker(),
+    destroy: scope.dispose,
+  };
+}

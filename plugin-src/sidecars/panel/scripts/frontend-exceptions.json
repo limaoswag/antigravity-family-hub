@@ -1,0 +1,250 @@
+[
+  {
+    "rule": "HOST_COLOR",
+    "file": "src/components/layout/overlay/overlayTheme.js",
+    "symbol": "syncWorkbenchThemeVars",
+    "reason": "把宿主主题值桥接到两个 ShadowRoot，业务组件从语义 token 取色。",
+    "boundary": "仅此同步函数读取并镜像宿主变量。",
+    "exit": "宿主提供统一主题变量注入后移除此桥接。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/ui/navigation.css",
+    "symbol": "@container (max-width: 30em) > .pill-tab-badge | display",
+    "reason": "窄容器隐藏导航徽标，保留标题空间。",
+    "boundary": "仅 30em 容器阈值内的徽标 display。",
+    "exit": "徽标基础显示规则不再与响应式隐藏冲突时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/controls.css",
+    "symbol": ".session-select .select-option-check[hidden] | display",
+    "reason": "隐藏勾选图形时保留占位，让会话选项文本对齐。",
+    "boundary": "仅会话选项的 hidden 勾选节点，visibility 仍为 hidden。",
+    "exit": "勾选列改成独立固定网格列后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/controls.css",
+    "symbol": ".scrollbar-rail.is-inactive | opacity",
+    "reason": "非活动或子任务展开动画期间隐藏自绘滚动条，覆盖悬停透明度。",
+    "boundary": "仅该滚动条状态的 opacity。",
+    "exit": "悬停与动画状态不再共享透明度规则时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-overview.css",
+    "symbol": ".telemetry-matrix.is-resizing-metric, .telemetry-matrix.is-resizing-metric * | cursor",
+    "reason": "拖动或缩放期间统一后代光标并阻止文本选择。",
+    "boundary": "仅已有拖动/缩放状态下的 cursor、user-select。",
+    "exit": "后代交互光标不再覆盖宿主操作状态时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-overview.css",
+    "symbol": ".telemetry-matrix.is-resizing-metric, .telemetry-matrix.is-resizing-metric * | user-select",
+    "reason": "拖动或缩放期间统一后代光标并阻止文本选择。",
+    "boundary": "仅已有拖动/缩放状态下的 cursor、user-select。",
+    "exit": "后代交互光标不再覆盖宿主操作状态时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-overview.css",
+    "symbol": ".telemetry-matrix.is-resizing-metric:not(.is-two-row), .telemetry-matrix.is-resizing-metric:not(.is-two-row) * | cursor",
+    "reason": "拖动或缩放期间统一后代光标并阻止文本选择。",
+    "boundary": "仅已有拖动/缩放状态下的 cursor、user-select。",
+    "exit": "后代交互光标不再覆盖宿主操作状态时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-tables.css",
+    "symbol": ".data-table tbody tr.step-vspacer, .data-table tbody tr.step-vspacer:hover, .data-table tbody tr.step-vsizer, .data-table tbody tr.step-vsizer:hover | background",
+    "reason": "虚拟表格的测量行和占位行不能继承普通数据行的背景、边框和内边距。",
+    "boundary": "仅虚拟占位/测量行的既有几何声明。",
+    "exit": "普通数据行规则明确排除这些辅助行后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-tables.css",
+    "symbol": ".data-table tbody tr.step-vsizer td | padding-top",
+    "reason": "虚拟表格的测量行和占位行不能继承普通数据行的背景、边框和内边距。",
+    "boundary": "仅虚拟占位/测量行的既有几何声明。",
+    "exit": "普通数据行规则明确排除这些辅助行后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-tables.css",
+    "symbol": ".data-table tbody tr.step-vsizer td | padding-bottom",
+    "reason": "虚拟表格的测量行和占位行不能继承普通数据行的背景、边框和内边距。",
+    "boundary": "仅虚拟占位/测量行的既有几何声明。",
+    "exit": "普通数据行规则明确排除这些辅助行后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-tables.css",
+    "symbol": ".data-table tbody tr.step-vsizer td | border",
+    "reason": "虚拟表格的测量行和占位行不能继承普通数据行的背景、边框和内边距。",
+    "boundary": "仅虚拟占位/测量行的既有几何声明。",
+    "exit": "普通数据行规则明确排除这些辅助行后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-tables.css",
+    "symbol": ".data-table tbody tr.step-vspacer td.step-vspacer-cell | padding",
+    "reason": "虚拟表格的测量行和占位行不能继承普通数据行的背景、边框和内边距。",
+    "boundary": "仅虚拟占位/测量行的既有几何声明。",
+    "exit": "普通数据行规则明确排除这些辅助行后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-tables.css",
+    "symbol": ".data-table tbody tr.step-vspacer td.step-vspacer-cell | border",
+    "reason": "虚拟表格的测量行和占位行不能继承普通数据行的背景、边框和内边距。",
+    "boundary": "仅虚拟占位/测量行的既有几何声明。",
+    "exit": "普通数据行规则明确排除这些辅助行后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-settings.css",
+    "symbol": ".preview-capsule-bar.is-dragging-capsule, .preview-capsule-bar.is-dragging-capsule *, .cli-status-preview.is-dragging-cli, .cli-status-preview.is-dragging-cli *, .is-dragging-modules, .is-dragging-modules *, .telemetry-matrix.is-dragging-matrix, .telemetry-matrix.is-dragging-matrix *, .step-table-preview-host.is-dragging-cols, .step-table-preview-host.is-dragging-cols * | cursor",
+    "reason": "拖动或缩放期间统一后代光标并阻止文本选择。",
+    "boundary": "仅已有拖动/缩放状态下的 cursor、user-select。",
+    "exit": "后代交互光标不再覆盖宿主操作状态时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-settings.css",
+    "symbol": ".preview-capsule-bar.is-dragging-capsule, .preview-capsule-bar.is-dragging-capsule *, .cli-status-preview.is-dragging-cli, .cli-status-preview.is-dragging-cli *, .is-dragging-modules, .is-dragging-modules *, .telemetry-matrix.is-dragging-matrix, .telemetry-matrix.is-dragging-matrix *, .step-table-preview-host.is-dragging-cols, .step-table-preview-host.is-dragging-cols * | user-select",
+    "reason": "拖动或缩放期间统一后代光标并阻止文本选择。",
+    "boundary": "仅已有拖动/缩放状态下的 cursor、user-select。",
+    "exit": "后代交互光标不再覆盖宿主操作状态时移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-settings.css",
+    "symbol": ".is-dragging-modules .preview-module-menu-btn, .telemetry-matrix.is-dragging-matrix > .preview-module-menu-btn, .telemetry-matrix.is-resizing-metric > .preview-module-menu-btn | opacity",
+    "reason": "拖动、缩放时隐藏模块菜单，覆盖容器 hover 的显现规则。",
+    "boundary": "仅操作中的模块菜单 opacity。",
+    "exit": "菜单显现规则直接排除操作状态后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/views-settings.css",
+    "symbol": ".settings-hidden-file-input | display",
+    "reason": "设置导入使用代理按钮，原生文件输入不参与布局。",
+    "boundary": "仅该文件输入的 display。",
+    "exit": "文件输入改为原生 hidden 属性且通过导入交互验收后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host) | --ui-font-scale",
+    "reason": "顶栏胶囊使用固定宿主字号，不跟随侧栏字体缩放。",
+    "boundary": "仅胶囊宿主 --ui-font-scale。",
+    "exit": "宿主与侧栏不再共享字体变量后移除。"
+  },
+  {
+    "rule": "HOST_COLOR",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host[data-dock=\"ide-titlebar\"]) | --text-primary",
+    "reason": "IDE 标题栏前景色与侧栏前景色分离，胶囊必须跟随标题栏。",
+    "boundary": "仅 ide-titlebar 宿主胶囊的 --text-primary。",
+    "exit": "宿主标题栏改为提供独立语义 token 后退出。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host:not([data-layout=\"ring-only\"])) .wm-update-dot | display",
+    "reason": "顶栏宽度分级隐藏低优先级指标和标签，覆盖组件显示规则。",
+    "boundary": "仅现有 ring-only/minimal/compact 状态的列出节点。",
+    "exit": "胶囊组件直接按布局分级挂载对应节点后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-update-label | display",
+    "reason": "顶栏宽度分级隐藏低优先级指标和标签，覆盖组件显示规则。",
+    "boundary": "仅现有 ring-only/minimal/compact 状态的列出节点。",
+    "exit": "胶囊组件直接按布局分级挂载对应节点后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-update-btn | display",
+    "reason": "顶栏宽度分级隐藏低优先级指标和标签，覆盖组件显示规则。",
+    "boundary": "仅现有 ring-only/minimal/compact 状态的列出节点。",
+    "exit": "胶囊组件直接按布局分级挂载对应节点后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host[data-layout=\"compact\"]) .wm-cap-slot[data-vis-rank=\"3\"], :host(.wm-capsule-host[data-layout=\"compact\"]) .wm-cap-slot[data-vis-rank=\"4\"], :host(.wm-capsule-host[data-layout=\"compact\"]) .wm-cap-slot[data-vis-rank=\"5\"], :host(.wm-capsule-host[data-layout=\"compact\"]) .wm-sep[data-sep-for-rank=\"3\"], :host(.wm-capsule-host[data-layout=\"compact\"]) .wm-sep[data-sep-for-rank=\"4\"], :host(.wm-capsule-host[data-layout=\"compact\"]) .wm-sep[data-sep-for-rank=\"5\"] | display",
+    "reason": "顶栏宽度分级隐藏低优先级指标和标签，覆盖组件显示规则。",
+    "boundary": "仅现有 ring-only/minimal/compact 状态的列出节点。",
+    "exit": "胶囊组件直接按布局分级挂载对应节点后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-cap-slot[data-vis-rank=\"2\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-cap-slot[data-vis-rank=\"3\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-cap-slot[data-vis-rank=\"4\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-cap-slot[data-vis-rank=\"5\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-sep[data-sep-for-rank=\"2\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-sep[data-sep-for-rank=\"3\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-sep[data-sep-for-rank=\"4\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-sep[data-sep-for-rank=\"5\"], :host(.wm-capsule-host[data-layout=\"minimal\"]) .wm-multi-label | display",
+    "reason": "顶栏宽度分级隐藏低优先级指标和标签，覆盖组件显示规则。",
+    "boundary": "仅现有 ring-only/minimal/compact 状态的列出节点。",
+    "exit": "胶囊组件直接按布局分级挂载对应节点后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"2\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"3\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"4\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"5\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-sep[data-sep-for-rank=\"2\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-sep[data-sep-for-rank=\"3\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-sep[data-sep-for-rank=\"4\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-sep[data-sep-for-rank=\"5\"], :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"1\"] .wm-ctx-pct, :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"1\"] .wm-slot-prefix, :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-cap-slot[data-vis-rank=\"1\"] .wm-quota-text, :host(.wm-capsule-host[data-layout=\"ring-only\"]) .wm-multi-label | display",
+    "reason": "顶栏宽度分级隐藏低优先级指标和标签，覆盖组件显示规则。",
+    "boundary": "仅现有 ring-only/minimal/compact 状态的列出节点。",
+    "exit": "胶囊组件直接按布局分级挂载对应节点后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/overlay.css",
+    "symbol": ".wm-popover-panel.is-instant, .wm-hover-tip.is-instant, .wm-multi-panel.is-instant | animation",
+    "reason": "停靠切换使用即时定位，不能保留面板入场动画。",
+    "boundary": "仅 is-instant 状态 animation。",
+    "exit": "即时切换不再命中入场动画规则后移除。"
+  },
+  {
+    "rule": "IMPORTANT",
+    "file": "src/styles/modern-ui.css",
+    "symbol": "[data-modern-ui=\"true\"] .live-sub-scroll-host.is-sub-animating > .scrollbar-rail | opacity",
+    "reason": "非活动或子任务展开动画期间隐藏自绘滚动条，覆盖悬停透明度。",
+    "boundary": "仅该滚动条状态的 opacity。",
+    "exit": "悬停与动画状态不再共享透明度规则时移除。"
+  },
+  {
+    "rule": "FIXED_FONT",
+    "file": "src/styles/overlay.css",
+    "symbol": ":host(.wm-capsule-host) | font-size",
+    "reason": "顶栏与输入框胶囊沿用宿主固定字号，避免侧栏缩放挤压工具栏。",
+    "boundary": "仅该胶囊/按钮的既有字号。",
+    "exit": "宿主提供独立字号变量且停靠宽度重新验收后移除。"
+  },
+  {
+    "rule": "FIXED_FONT",
+    "file": "src/styles/overlay.css",
+    "symbol": ".wm-multi-btn | font-size",
+    "reason": "顶栏与输入框胶囊沿用宿主固定字号，避免侧栏缩放挤压工具栏。",
+    "boundary": "仅该胶囊/按钮的既有字号。",
+    "exit": "宿主提供独立字号变量且停靠宽度重新验收后移除。"
+  },
+  {
+    "rule": "FIXED_FONT",
+    "file": "src/styles/overlay.css",
+    "symbol": ".wm-capsule-btn | font-size",
+    "reason": "顶栏与输入框胶囊沿用宿主固定字号，避免侧栏缩放挤压工具栏。",
+    "boundary": "仅该胶囊/按钮的既有字号。",
+    "exit": "宿主提供独立字号变量且停靠宽度重新验收后移除。"
+  },
+  {
+    "rule": "FIXED_FONT",
+    "file": "src/styles/overlay.css",
+    "symbol": ".wm-update-btn | font-size",
+    "reason": "顶栏与输入框胶囊沿用宿主固定字号，避免侧栏缩放挤压工具栏。",
+    "boundary": "仅该胶囊/按钮的既有字号。",
+    "exit": "宿主提供独立字号变量且停靠宽度重新验收后移除。"
+  }
+]

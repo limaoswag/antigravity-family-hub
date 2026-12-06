@@ -1,0 +1,10 @@
+services:
+  agy-family-hub:
+    build: .
+    container_name: agy-family-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7870:7870"
+    volumes:
+      - ./server/config.json:/app/config.json:ro
+      - ./server/data:/app/data
