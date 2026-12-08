@@ -38,17 +38,32 @@ SESSION_TTL_SEC = 7 * 24 * 3600
 COOKIE_NAME = "agy_family_session"
 DB_LOCK = threading.Lock()
 
-# 默认整池参考估值（USD）；可通过 config.json 的 poolEstimates 覆盖，并随校准样本动态收敛
+# 默认整池基准估值（USD，按同池 1.0x 基准模型如 Gemini 4 Neon 折算）；
+# 可通过 config.json 的 poolEstimates 覆盖，并随客户端官方实测 / 服务端校准样本动态收敛
 DEFAULT_POOL_ESTIMATES: dict[str, dict[str, float]] = {
-    "Gemini": {"5h": 200.0, "weekly": 1000.0},
+    "Gemini": {"5h": 600.0, "weekly": 2400.0},
     "Claude & GPT": {"5h": 40.0, "weekly": 80.0},
 }
+
+# 默认分模型配额扣减倍率（相对同池 1.0x 基准模型）
+# 依据 Antigravity 官方 API 连续单步实测：Neon=1.0x($600/$2400), Carbon≈3.3x($731/wk), Hydrogen≈7.0x($340/wk)
+DEFAULT_MODEL_MULTIPLIERS: dict[str, list[tuple[str, float]]] = {
+    "Gemini": [
+        ("hydrogen", 7.0),
+        ("carbon", 3.3),
+        ("neon", 1.0),
+    ],
+    "Claude & GPT": [],
+}
+
 CONFLICT_WINDOW_MS = 15 * 60 * 1000
 CONFLICT_DIFF_PCT = 10.0
 GAP_MIN_USD = 5.0
 GAP_MIN_RATIO = 0.30
 MAX_CALIBRATION_SAMPLES = 30
 MIN_CALIBRATION_SAMPLES = 3
+CALIBRATION_SCHEMA_VER = 2
+CLIENT_CAL_MAX_AGE_MS = 7 * 24 * 3600 * 1000
 
 
 def utc_now_iso() -> str:
@@ -74,6 +89,37 @@ def infer_pool_key(family: str, model: str) -> str:
     if any(k in txt for k in ("gemini", "neon", "carbon", "hydrogen", "argon")):
         return "Gemini"
     return "Gemini"
+
+
+def normalize_model_key(model: str) -> str:
+    return " ".join(str(model or "").strip().lower().split())
+
+
+def resolve_model_multiplier(
+    pool_key: str,
+    model_name: str,
+    learned: dict[str, dict[str, float]] | None = None,
+    overrides: dict[str, dict[str, float]] | None = None,
+) -> float:
+    """解析单个模型在所属配额池中的扣减倍率（相对同池 1.0x 基准模型）。"""
+    mk = normalize_model_key(model_name)
+    if not mk:
+        return 1.0
+    if overrides and pool_key in overrides:
+        for k, v in overrides[pool_key].items():
+            if k == mk or (k and k in mk):
+                return max(0.2, min(20.0, safe_num(v, 1.0)))
+    if learned and pool_key in learned:
+        pm = learned[pool_key]
+        if mk in pm:
+            return max(0.2, min(20.0, safe_num(pm[mk], 1.0)))
+        for k, v in pm.items():
+            if k and k in mk:
+                return max(0.2, min(20.0, safe_num(v, 1.0)))
+    for keyword, mult in DEFAULT_MODEL_MULTIPLIERS.get(pool_key, []):
+        if keyword in mk:
+            return mult
+    return 1.0
 
 
 def sha256_hex(text: str) -> str:
@@ -105,6 +151,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
     cfg.setdefault("sessionSecret", "")
     cfg.setdefault("members", [])
     cfg.setdefault("poolEstimates", {})
+    cfg.setdefault("modelMultipliers", {})
     if not cfg["sessionSecret"]:
         cfg["sessionSecret"] = sha256_hex(f"agy-family-{cfg['dashboardPassword']}-{config_path}")
     return cfg
@@ -118,6 +165,7 @@ class Store:
         start_date: str = "2026-12-06",
         start_hour: str = "06:00",
         pool_estimates: dict[str, Any] | None = None,
+        model_multipliers: dict[str, Any] | None = None,
     ):
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +183,17 @@ class Store:
                         cur["5h"] = safe_num(vals["5h"])
                     if "weekly" in vals and safe_num(vals["weekly"]) > 0:
                         cur["weekly"] = safe_num(vals["weekly"])
+        self.model_multiplier_overrides: dict[str, dict[str, float]] = {}
+        if isinstance(model_multipliers, dict):
+            for pk, mmap in model_multipliers.items():
+                if isinstance(mmap, dict):
+                    cleaned = {
+                        normalize_model_key(mk): safe_num(mv, 1.0)
+                        for mk, mv in mmap.items()
+                        if normalize_model_key(mk) and safe_num(mv) > 0
+                    }
+                    if cleaned:
+                        self.model_multiplier_overrides[pk] = cleaned
         self._init_db()
         self.sync_members(members_cfg)
         self.recalculate_start_date_history()
@@ -252,13 +311,42 @@ class Store:
                     observed_ms INTEGER NOT NULL,
                     delta_used_pct REAL NOT NULL,
                     delta_family_usd REAL NOT NULL,
-                    implied_full_usd REAL NOT NULL
+                    implied_full_usd REAL NOT NULL,
+                    schema_ver INTEGER NOT NULL DEFAULT 2
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_cal_pool_bucket
                     ON calibration_samples(pool_key, bucket, id DESC);
+
+                CREATE TABLE IF NOT EXISTS pool_model_rates (
+                    pool_key TEXT NOT NULL,
+                    model_key TEXT NOT NULL,
+                    model_label TEXT NOT NULL DEFAULT '',
+                    multiplier REAL NOT NULL,
+                    samples INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (pool_key, model_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS pool_client_calibrations (
+                    pool_key TEXT NOT NULL,
+                    bucket TEXT NOT NULL,
+                    eq_full_usd REAL NOT NULL,
+                    samples INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (pool_key, bucket)
+                );
                 """
             )
+            cal_cols = {r["name"] for r in conn.execute("PRAGMA table_info(calibration_samples)").fetchall()}
+            if "schema_ver" not in cal_cols:
+                conn.execute(
+                    "ALTER TABLE calibration_samples ADD COLUMN schema_ver INTEGER NOT NULL DEFAULT 1"
+                )
+                # 清理旧版未加权混杂基线，避免 v1->v2 迁移初期产生跳变样本
+                conn.execute("DELETE FROM pool_baselines")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(device_snapshots)").fetchall()}
             if "hourly_today_json" not in cols:
                 conn.execute(
@@ -463,21 +551,142 @@ class Store:
                     ),
                 )
 
-    def _get_calibrated_full_usd(self, conn: sqlite3.Connection, pool_key: str, bucket: str) -> tuple[float, int, str]:
-        """返回 (整池估值USD, 校准样本数, 来源 'calibrated'|'reference')。"""
+    def _load_learned_multipliers(self, conn: sqlite3.Connection, now_ms: int | None = None) -> tuple[dict[str, dict[str, float]], dict[str, list[dict[str, Any]]]]:
+        """加载客户端官方实测并持久化的分模型倍率（仅采纳 7 天内样本 >=3 的记录）。"""
+        cutoff = (now_ms or int(time.time() * 1000)) - CLIENT_CAL_MAX_AGE_MS
+        rows = conn.execute(
+            """
+            SELECT pool_key, model_key, model_label, multiplier, samples
+            FROM pool_model_rates
+            WHERE samples >= ? AND updated_ms >= ?
+            """,
+            (MIN_CALIBRATION_SAMPLES, cutoff),
+        ).fetchall()
+        learned: dict[str, dict[str, float]] = {}
+        display: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            pk = str(r["pool_key"])
+            mk = str(r["model_key"])
+            mult = max(0.2, min(20.0, safe_num(r["multiplier"], 1.0)))
+            learned.setdefault(pk, {})[mk] = mult
+            display.setdefault(pk, []).append(
+                {
+                    "model": str(r["model_label"] or mk),
+                    "multiplier": round(mult, 2),
+                    "samples": safe_int(r["samples"]),
+                    "source": "calibrated",
+                }
+            )
+        return learned, display
+
+    def _ingest_client_rate_estimates(
+        self,
+        conn: sqlite3.Connection,
+        now_iso: str,
+        now_ms: int,
+        quota_pools: list[dict[str, Any]],
+        conflicted_pools: set[str],
+    ) -> None:
+        """吸收 v1.6.1+ 客户端上报的官方单步实测满池估值与分模型扣减倍率。"""
+        for p in quota_pools:
+            pk = str(p.get("poolKey") or "")
+            if not pk or pk in conflicted_pools:
+                continue
+            re_obj = p.get("rateEstimate")
+            if not isinstance(re_obj, dict):
+                continue
+            for bucket, eq_key, samp_key, src_key in (
+                ("5h", "eqFull5hUsd", "samples5h", "source5h"),
+                ("weekly", "eqFullWeeklyUsd", "samplesWeekly", "sourceWeekly"),
+            ):
+                eq_usd = safe_num(re_obj.get(eq_key))
+                samples = safe_int(re_obj.get(samp_key))
+                src = str(re_obj.get(src_key) or "")
+                if src == "calibrated" and samples >= MIN_CALIBRATION_SAMPLES and 5.0 <= eq_usd <= 20000.0:
+                    prev = conn.execute(
+                        "SELECT samples, updated_ms FROM pool_client_calibrations WHERE pool_key = ? AND bucket = ?",
+                        (pk, bucket),
+                    ).fetchone()
+                    # 优先保留样本更多或更新鲜的官方实测校准
+                    if (
+                        prev is None
+                        or samples >= safe_int(prev["samples"])
+                        or now_ms - int(prev["updated_ms"] or 0) > 6 * 3600 * 1000
+                    ):
+                        conn.execute(
+                            """
+                            INSERT INTO pool_client_calibrations(pool_key, bucket, eq_full_usd, samples, updated_at, updated_ms)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(pool_key, bucket) DO UPDATE SET
+                                eq_full_usd = excluded.eq_full_usd,
+                                samples = excluded.samples,
+                                updated_at = excluded.updated_at,
+                                updated_ms = excluded.updated_ms
+                            """,
+                            (pk, bucket, round(eq_usd, 2), samples, now_iso, now_ms),
+                        )
+
+            for m_item in re_obj.get("models") or []:
+                if not isinstance(m_item, dict):
+                    continue
+                mlabel = str(m_item.get("model") or "").strip()
+                mk = normalize_model_key(mlabel)
+                mult = safe_num(m_item.get("multiplier"))
+                msamp = safe_int(m_item.get("samples"))
+                if not mk or msamp < MIN_CALIBRATION_SAMPLES or not (0.2 <= mult <= 20.0):
+                    continue
+                prev_m = conn.execute(
+                    "SELECT samples, updated_ms FROM pool_model_rates WHERE pool_key = ? AND model_key = ?",
+                    (pk, mk),
+                ).fetchone()
+                if (
+                    prev_m is None
+                    or msamp >= safe_int(prev_m["samples"])
+                    or now_ms - int(prev_m["updated_ms"] or 0) > 6 * 3600 * 1000
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO pool_model_rates(pool_key, model_key, model_label, multiplier, samples, updated_at, updated_ms)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(pool_key, model_key) DO UPDATE SET
+                            model_label = excluded.model_label,
+                            multiplier = excluded.multiplier,
+                            samples = excluded.samples,
+                            updated_at = excluded.updated_at,
+                            updated_ms = excluded.updated_ms
+                        """,
+                        (pk, mk, mlabel, round(mult, 2), msamp, now_iso, now_ms),
+                    )
+
+    def _get_calibrated_full_usd(
+        self, conn: sqlite3.Connection, pool_key: str, bucket: str, now_ms: int | None = None
+    ) -> tuple[float, int, str]:
+        """返回 (整池基准估值USD, 校准样本数, 来源 'calibrated'|'client_calibrated'|'reference')。"""
         base_default = self.pool_estimates.get(pool_key, {"5h": 100.0, "weekly": 400.0}).get(bucket, 100.0)
         rows = conn.execute(
             """
             SELECT implied_full_usd FROM calibration_samples
-            WHERE pool_key = ? AND bucket = ?
+            WHERE pool_key = ? AND bucket = ? AND schema_ver = ?
             ORDER BY id DESC
             LIMIT ?
             """,
-            (pool_key, bucket, MAX_CALIBRATION_SAMPLES),
+            (pool_key, bucket, CALIBRATION_SCHEMA_VER, MAX_CALIBRATION_SAMPLES),
         ).fetchall()
         vals = [safe_num(r["implied_full_usd"]) for r in rows if safe_num(r["implied_full_usd"]) > 0]
         if len(vals) >= MIN_CALIBRATION_SAMPLES:
             return round(float(statistics.median(vals)), 2), len(vals), "calibrated"
+
+        cutoff = (now_ms or int(time.time() * 1000)) - CLIENT_CAL_MAX_AGE_MS
+        crow = conn.execute(
+            """
+            SELECT eq_full_usd, samples FROM pool_client_calibrations
+            WHERE pool_key = ? AND bucket = ? AND samples >= ? AND updated_ms >= ?
+            """,
+            (pool_key, bucket, MIN_CALIBRATION_SAMPLES, cutoff),
+        ).fetchone()
+        if crow and safe_num(crow["eq_full_usd"]) > 0:
+            return round(safe_num(crow["eq_full_usd"]), 2), safe_int(crow["samples"]), "client_calibrated"
+
         return round(float(base_default), 2), len(vals), "reference"
 
     def _detect_conflicts_in_conn(
@@ -549,47 +758,87 @@ class Store:
         quota_pools: list[dict[str, Any]],
         conflicted_pools: set[str],
     ) -> None:
-        """基于连续官方水位下降与同期全组真实上报增量，增量采集整池校准样本。"""
-        # 仅当无读数冲突、且当前有 >=2 名成员在线或所有已绑定成员都在近 15 分钟内上报时，才允许写入校准样本
+        """基于连续官方水位下降与同期全组【分模型加权基准费用】增量，采集整池校准样本。"""
         snaps = conn.execute("SELECT member_id, last_seen_ms, quota_pools_json FROM device_snapshots").fetchall()
         active_members = {r["id"] for r in conn.execute("SELECT id FROM members WHERE active = 1").fetchall()}
         reported_members = {s["member_id"] for s in snaps if s["member_id"] in active_members}
-        # 计算所有设备当前上报的各池周期费用（仅统计 15 分钟内在线成员，避免离线滞后污染样本）
         fresh_cutoff = now_ms - 15 * 60 * 1000
-        all_reported_fresh = bool(reported_members) and all(
-            any(s["member_id"] == mid and int(s["last_seen_ms"] or 0) >= fresh_cutoff for s in snaps)
-            for mid in reported_members
+        fresh_members = {
+            s["member_id"]
+            for s in snaps
+            if s["member_id"] in active_members and int(s["last_seen_ms"] or 0) >= fresh_cutoff
+        }
+        enough_fresh = bool(reported_members) and (
+            len(fresh_members) >= 2 or reported_members.issubset(fresh_members)
         )
-        # 按池子汇总全组最近一次在日历中的周期费用
-        fam_5h: dict[str, float] = {}
-        fam_wk: dict[str, float] = {}
+
+        learned_mults, _ = self._load_learned_multipliers(conn, now_ms)
+        # 从清洗后的近 7 天 daily_history 汇总加权周费用与成员近 2 天平均倍率
+        today_utc = datetime.now(timezone.utc).date()
+        wk_start = max(self.start_date, (today_utc - timedelta(days=7)).strftime("%Y-%m-%d"))
+        recent_start = max(self.start_date, (today_utc - timedelta(days=2)).strftime("%Y-%m-%d"))
+        dh_rows = conn.execute(
+            "SELECT report_date, member_id, models_json FROM daily_history WHERE report_date >= ?",
+            (wk_start,),
+        ).fetchall()
+        fam_wk_weighted: dict[str, float] = {}
+        member_recent_raw: dict[tuple[str, str], float] = {}
+        member_recent_w: dict[tuple[str, str], float] = {}
+        for r in dh_rows:
+            mid_r = str(r["member_id"])
+            rdate = str(r["report_date"] or "")
+            for mod in json.loads(r["models_json"] or "[]"):
+                c_val = safe_num(mod.get("costUsd"))
+                if c_val <= 0:
+                    continue
+                pk_inf = infer_pool_key(str(mod.get("family") or ""), str(mod.get("model") or ""))
+                mult = resolve_model_multiplier(
+                    pk_inf, str(mod.get("model") or ""), learned_mults, self.model_multiplier_overrides
+                )
+                w_val = c_val * mult
+                fam_wk_weighted[pk_inf] = fam_wk_weighted.get(pk_inf, 0.0) + w_val
+                if rdate >= recent_start:
+                    key_mr = (pk_inf, mid_r)
+                    member_recent_raw[key_mr] = member_recent_raw.get(key_mr, 0.0) + c_val
+                    member_recent_w[key_mr] = member_recent_w.get(key_mr, 0.0) + w_val
+
+        fam_5h_weighted: dict[str, float] = {}
         for s in snaps:
+            if int(s["last_seen_ms"] or 0) < fresh_cutoff:
+                continue
+            mid_s = str(s["member_id"])
             for qp in json.loads(s["quota_pools_json"] or "[]"):
                 pk = str(qp.get("poolKey") or "")
                 if not pk:
                     continue
-                if int(s["last_seen_ms"] or 0) >= fresh_cutoff:
-                    fam_5h[pk] = fam_5h.get(pk, 0.0) + safe_num(qp.get("cycle5hCostUsd"))
-                fam_wk[pk] = fam_wk.get(pk, 0.0) + safe_num(qp.get("cycleWeeklyCostUsd"))
+                c5 = safe_num(qp.get("cycle5hCostUsd"))
+                if c5 <= 0:
+                    continue
+                r_raw = member_recent_raw.get((pk, mid_s), 0.0)
+                r_w = member_recent_w.get((pk, mid_s), 0.0)
+                m_avg = max(0.5, min(10.0, (r_w / r_raw))) if r_raw > 0 else 1.0
+                fam_5h_weighted[pk] = fam_5h_weighted.get(pk, 0.0) + c5 * m_avg
 
         for p in quota_pools:
             pk = str(p.get("poolKey") or "")
             if not pk or pk in conflicted_pools:
                 continue
-            for bucket, has_flag, used_val, reset_val, fam_usd in (
+            for bucket, has_flag, used_val, reset_val, fam_usd, min_dpct in (
                 (
                     "5h",
                     bool(p.get("has5h")),
                     max(0.0, min(100.0, safe_num(p.get("usedPct"), 100.0 - safe_num(p.get("remainingPct"), 100.0)))),
                     str(p.get("resetTime") or ""),
-                    fam_5h.get(pk, 0.0),
+                    fam_5h_weighted.get(pk, 0.0),
+                    1.0,
                 ),
                 (
                     "weekly",
                     bool(p.get("hasWeekly")),
                     max(0.0, min(100.0, safe_num(p.get("weeklyUsedPct"), 100.0 - safe_num(p.get("weeklyRemainingPct"), 100.0)))),
                     str(p.get("weeklyResetTime") or ""),
-                    fam_wk.get(pk, 0.0),
+                    fam_wk_weighted.get(pk, 0.0),
+                    0.5,
                 ),
             ):
                 if not has_flag:
@@ -611,8 +860,13 @@ class Store:
                 prev_ms = int(prev["observed_ms"] or 0)
                 elapsed_ms = now_ms - prev_ms
 
-                # 发生重置、额度回升或采样间隔超过 90 分钟 → 重建基线
-                if (reset_val and prev_reset and reset_val != prev_reset) or used_val < prev_used - 0.5 or elapsed_ms > 90 * 60 * 1000:
+                # 发生重置、额度回升、费用回退或采样间隔超过 90 分钟 → 重建基线
+                if (
+                    (reset_val and prev_reset and reset_val != prev_reset)
+                    or used_val < prev_used - 0.5
+                    or fam_usd < prev_usd - 0.1
+                    or elapsed_ms > 90 * 60 * 1000
+                ):
                     conn.execute(
                         "UPDATE pool_baselines SET used_pct=?, reset_time=?, family_usd=?, observed_ms=? WHERE pool_key=? AND bucket=?",
                         (used_val, reset_val, fam_usd, now_ms, pk, bucket),
@@ -621,21 +875,33 @@ class Store:
 
                 delta_pct = round(used_val - prev_used, 2)
                 delta_usd = round(fam_usd - prev_usd, 4)
-                # 足够显著的变化且全员在线无明显积压才采集校准样本（拒绝偏离已有估值 >50% 的异常缺口）
-                if delta_pct >= 1.5 and delta_usd >= 1.5 and elapsed_ms >= 3 * 60 * 1000:
+                if delta_pct >= min_dpct and delta_usd >= 1.0 and elapsed_ms >= 3 * 60 * 1000:
                     implied = delta_usd / (delta_pct / 100.0)
-                    cur_est, sample_cnt, _ = self._get_calibrated_full_usd(conn, pk, bucket)
-                    within_bounds = (0.35 * cur_est <= implied <= 2.2 * cur_est) if sample_cnt < MIN_CALIBRATION_SAMPLES else (0.55 * cur_est <= implied <= 1.65 * cur_est)
-                    if all_reported_fresh and within_bounds:
+                    cur_est, sample_cnt, _ = self._get_calibrated_full_usd(conn, pk, bucket, now_ms)
+                    within_bounds = (
+                        (0.40 * cur_est <= implied <= 2.0 * cur_est)
+                        if sample_cnt < MIN_CALIBRATION_SAMPLES
+                        else (0.55 * cur_est <= implied <= 1.65 * cur_est)
+                    )
+                    if enough_fresh and within_bounds:
                         conn.execute(
                             """
                             INSERT INTO calibration_samples(
                                 pool_key, bucket, observed_at, observed_ms,
-                                delta_used_pct, delta_family_usd, implied_full_usd
+                                delta_used_pct, delta_family_usd, implied_full_usd, schema_ver
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (pk, bucket, now_iso, now_ms, delta_pct, delta_usd, round(implied, 2)),
+                            (
+                                pk,
+                                bucket,
+                                now_iso,
+                                now_ms,
+                                delta_pct,
+                                delta_usd,
+                                round(implied, 2),
+                                CALIBRATION_SCHEMA_VER,
+                            ),
                         )
                     conn.execute(
                         "UPDATE pool_baselines SET used_pct=?, reset_time=?, family_usd=?, observed_ms=? WHERE pool_key=? AND bucket=?",
@@ -834,6 +1100,7 @@ class Store:
 
                 if not quota_is_stale:
                     _, conflicted_pools = self._detect_conflicts_in_conn(conn, now_ms)
+                    self._ingest_client_rate_estimates(conn, now_iso, now_ms, quota_pools, conflicted_pools)
                     self._update_calibration_baselines(conn, now_iso, now_ms, quota_pools, conflicted_pools)
 
     def get_dashboard(self, window: str) -> dict[str, Any]:
@@ -939,14 +1206,15 @@ class Store:
                 (self.start_date,),
             ).fetchall()
 
-            # 预读取每个池子的校准整池估值
+            # 预读取每个池子的校准整池估值与已实测分模型倍率
+            learned_mults, learned_mult_display = self._load_learned_multipliers(conn, now_ms)
             calibrated_cache: dict[tuple[str, str], tuple[float, int, str]] = {}
             if quota_row:
                 for p_raw in json.loads(quota_row["pools_json"] or "[]"):
                     pk_c = str(p_raw.get("poolKey") or "")
                     if pk_c:
-                        calibrated_cache[(pk_c, "5h")] = self._get_calibrated_full_usd(conn, pk_c, "5h")
-                        calibrated_cache[(pk_c, "weekly")] = self._get_calibrated_full_usd(conn, pk_c, "weekly")
+                        calibrated_cache[(pk_c, "5h")] = self._get_calibrated_full_usd(conn, pk_c, "5h", now_ms)
+                        calibrated_cache[(pk_c, "weekly")] = self._get_calibrated_full_usd(conn, pk_c, "weekly", now_ms)
 
         snaps_by_member: dict[str, list[sqlite3.Row]] = {}
         for r in snaps_rows:
@@ -1164,22 +1432,34 @@ class Store:
         if quota_row:
             pools = json.loads(quota_row["pools_json"] or "[]")
 
-            # 按成员从近 7 天历史模型汇总兜底各池费用比例
-            fallback_week_by_pool: dict[str, dict[str, float]] = {}
+            # 按成员从已按 startDate/startHour 清洗的近 7 天 daily_history 汇总各池「原始费用 + 分模型加权基准费用」
             fallback_recent_pool_ratio: dict[str, dict[str, float]] = {}
+            member_today_raw: dict[tuple[str, str], float] = {}
+            member_today_w: dict[tuple[str, str], float] = {}
+            member_recent_raw: dict[tuple[str, str], float] = {}
+            member_recent_w: dict[tuple[str, str], float] = {}
             for r in week_history_rows:
                 mid_r = r["member_id"]
+                rdate_r = str(r["report_date"] or "")
                 raw_mods = r["models_json"] if "models_json" in r.keys() else "[]"
                 for mod in json.loads(raw_mods or "[]"):
-                    pk_inf = infer_pool_key(str(mod.get("family") or ""), str(mod.get("model") or ""))
+                    mname_r = str(mod.get("model") or "")
+                    pk_inf = infer_pool_key(str(mod.get("family") or ""), mname_r)
                     c_val = safe_num(mod.get("costUsd"))
                     if c_val <= 0:
                         continue
-                    fallback_week_by_pool.setdefault(pk_inf, {})
-                    fallback_week_by_pool[pk_inf][mid_r] = fallback_week_by_pool[pk_inf].get(mid_r, 0.0) + c_val
-                    if str(r["report_date"] or "") >= two_days_ago:
+                    mult = resolve_model_multiplier(
+                        pk_inf, mname_r, learned_mults, self.model_multiplier_overrides
+                    )
+                    w_val = c_val * mult
+                    if rdate_r == latest_report_date:
+                        member_today_raw[(pk_inf, mid_r)] = member_today_raw.get((pk_inf, mid_r), 0.0) + c_val
+                        member_today_w[(pk_inf, mid_r)] = member_today_w.get((pk_inf, mid_r), 0.0) + w_val
+                    if rdate_r >= two_days_ago:
                         fallback_recent_pool_ratio.setdefault(mid_r, {})
                         fallback_recent_pool_ratio[mid_r][pk_inf] = fallback_recent_pool_ratio[mid_r].get(pk_inf, 0.0) + c_val
+                        member_recent_raw[(pk_inf, mid_r)] = member_recent_raw.get((pk_inf, mid_r), 0.0) + c_val
+                        member_recent_w[(pk_inf, mid_r)] = member_recent_w.get((pk_inf, mid_r), 0.0) + w_val
 
             for p in pools:
                 pk = str(p.get("poolKey") or "")
@@ -1194,6 +1474,34 @@ class Store:
                 if reset_dt:
                     start_local = reset_dt - timedelta(hours=5) + timedelta(hours=tz_offset_hours)
                     c5_start_key = (start_local.strftime("%Y-%m-%d"), f"{start_local.hour:02d}:00")
+
+                # 对齐官方周周期起点日期（与 startDate 取较晚值，防跨周后旧周账混入）
+                wk_reset_dt = parse_iso_utc(p.get("weeklyResetTime"))
+                wk_start_date = self.start_date
+                if wk_reset_dt:
+                    wk_start_local = wk_reset_dt - timedelta(days=7) + timedelta(hours=tz_offset_hours)
+                    wk_start_date = max(self.start_date, wk_start_local.strftime("%Y-%m-%d"))
+
+                # 按该池实际周周期从清洗后的 daily_history 汇总每位成员的原始 & 分模型加权周费用
+                clean_wk_raw: dict[str, float] = {}
+                clean_wk_weighted: dict[str, float] = {}
+                for r in week_history_rows:
+                    if str(r["report_date"] or "") < wk_start_date:
+                        continue
+                    mid_r = r["member_id"]
+                    raw_mods = r["models_json"] if "models_json" in r.keys() else "[]"
+                    for mod in json.loads(raw_mods or "[]"):
+                        mname_r = str(mod.get("model") or "")
+                        if infer_pool_key(str(mod.get("family") or ""), mname_r) != pk:
+                            continue
+                        c_val = safe_num(mod.get("costUsd"))
+                        if c_val <= 0:
+                            continue
+                        mult = resolve_model_multiplier(
+                            pk, mname_r, learned_mults, self.model_multiplier_overrides
+                        )
+                        clean_wk_raw[mid_r] = clean_wk_raw.get(mid_r, 0.0) + c_val
+                        clean_wk_weighted[mid_r] = clean_wk_weighted.get(mid_r, 0.0) + c_val * mult
 
                 # 从持久化 hourly_history 精确切出当前跨零点 5h 窗口内每位成员的费用
                 hourly_5h_by_member: dict[str, float] = {}
@@ -1228,10 +1536,33 @@ class Store:
                         share_p = (recent_pools.get(pk, 0.0) / recent_sum) if recent_sum > 0 else (1.0 if pk == "Gemini" else 0.0)
                         fb_5h = hourly_5h_by_member[mid_m] * share_p
 
-                    fb_wk = fallback_week_by_pool.get(pk, {}).get(mid_m, 0.0)
-                    # 若客户端有新鲜原生 5h 值优先取较大/原生值（防跨零点客户端归零或漏算）
+                    # 周池优先采用按 startDate/startHour 与官方周起点清洗后的 daily_history 分模型累计，
+                    # 彻底杜绝客户端把 startDate 之前的旧账混入周池费用
+                    c_wk_raw = clean_wk_raw.get(mid_m, 0.0)
+                    c_wk_w = clean_wk_weighted.get(mid_m, 0.0)
+                    if c_wk_raw > 0:
+                        eff_wk = c_wk_raw
+                        eff_wk_weighted = c_wk_w
+                        wk_mult = max(0.5, min(10.0, c_wk_w / c_wk_raw))
+                    else:
+                        eff_wk = cur_wk
+                        eff_wk_weighted = cur_wk
+                        wk_mult = 1.0
+
+                    # 成员 5h 模型倍率：优先取今日模型均值，其次近 2 天，再次本周
+                    t_raw = member_today_raw.get((pk, mid_m), 0.0)
+                    t_w = member_today_w.get((pk, mid_m), 0.0)
+                    r_raw = member_recent_raw.get((pk, mid_m), 0.0)
+                    r_w = member_recent_w.get((pk, mid_m), 0.0)
+                    if t_raw > 0:
+                        m_5h_mult = max(0.5, min(10.0, t_w / t_raw))
+                    elif r_raw > 0:
+                        m_5h_mult = max(0.5, min(10.0, r_w / r_raw))
+                    else:
+                        m_5h_mult = wk_mult
+
                     eff_5h = 0.0 if stale_5h else (cur_5h if cur_5h > 0 else fb_5h)
-                    eff_wk = cur_wk if cur_wk > 0 else fb_wk
+                    eff_5h_weighted = eff_5h * m_5h_mult
 
                     if eff_5h > 0 or eff_wk > 0:
                         if not existing:
@@ -1251,23 +1582,53 @@ class Store:
                             pool_entries[mid_m] = existing
                         existing["cycle5hCostUsd"] = eff_5h
                         existing["cycleWeeklyCostUsd"] = eff_wk
+                        existing["weighted5hCostUsd"] = eff_5h_weighted
+                        existing["weightedWeeklyCostUsd"] = eff_wk_weighted
+                        existing["avgMultiplier"] = round(wk_mult, 2)
+                        existing["avg5hMultiplier"] = round(m_5h_mult, 2)
                         if stale_5h:
                             existing["cycle5hCalls"] = 0
                             existing["cycle5hTokens"] = 0
                     elif existing and stale_5h:
-                        pool_entries[mid_m] = {**existing, "cycle5hCostUsd": 0.0, "cycle5hCalls": 0, "cycle5hTokens": 0}
+                        pool_entries[mid_m] = {
+                            **existing,
+                            "cycle5hCostUsd": 0.0,
+                            "weighted5hCostUsd": 0.0,
+                            "cycle5hCalls": 0,
+                            "cycle5hTokens": 0,
+                        }
 
                 sum_5h = sum(safe_num(x.get("cycle5hCostUsd")) for x in pool_entries.values())
                 sum_wk = sum(safe_num(x.get("cycleWeeklyCostUsd")) for x in pool_entries.values())
+                sum_5h_w = sum(safe_num(x.get("weighted5hCostUsd"), safe_num(x.get("cycle5hCostUsd"))) for x in pool_entries.values())
+                sum_wk_w = sum(safe_num(x.get("weightedWeeklyCostUsd"), safe_num(x.get("cycleWeeklyCostUsd"))) for x in pool_entries.values())
                 p["familyReported5hCostUsd"] = round(sum_5h, 4)
                 p["familyReportedWeeklyCostUsd"] = round(sum_wk, 4)
+                p["familyWeighted5hCostUsd"] = round(sum_5h_w, 4)
+                p["familyWeightedWeeklyCostUsd"] = round(sum_wk_w, 4)
 
                 full_5h_usd, cal_5h_n, cal_5h_src = calibrated_cache.get(
-                    (pk, "5h"), (self.pool_estimates.get(pk, {}).get("5h", 200.0), 0, "reference")
+                    (pk, "5h"), (self.pool_estimates.get(pk, {}).get("5h", 600.0), 0, "reference")
                 )
                 full_wk_usd, cal_wk_n, cal_wk_src = calibrated_cache.get(
-                    (pk, "weekly"), (self.pool_estimates.get(pk, {}).get("weekly", 1000.0), 0, "reference")
+                    (pk, "weekly"), (self.pool_estimates.get(pk, {}).get("weekly", 2400.0), 0, "reference")
                 )
+                # 构造当前池生效的分模型倍率摘要供前端透明展示
+                eff_mult_summary: list[dict[str, Any]] = []
+                if pk == "Gemini":
+                    for label_m, key_m in (("Neon", "gemini 4 neon"), ("Carbon", "gemini 4 carbon"), ("Hydrogen", "gemini 4 hydrogen")):
+                        mv = resolve_model_multiplier(pk, key_m, learned_mults, self.model_multiplier_overrides)
+                        is_learned = key_m in learned_mults.get(pk, {})
+                        eff_mult_summary.append(
+                            {"label": label_m, "multiplier": round(mv, 1), "calibrated": is_learned}
+                        )
+                elif pk in learned_mult_display:
+                    for item_lm in learned_mult_display[pk]:
+                        eff_mult_summary.append(
+                            {"label": item_lm["model"], "multiplier": round(item_lm["multiplier"], 1), "calibrated": True}
+                        )
+                p["modelMultipliers"] = eff_mult_summary
+
                 p["calibration"] = {
                     "full5hUsd": full_5h_usd,
                     "samples5h": cal_5h_n,
@@ -1276,11 +1637,12 @@ class Store:
                     "samplesWeekly": cal_wk_n,
                     "sourceWeekly": cal_wk_src,
                     "hasConflict": pk in conflicted_pools,
+                    "weightedMode": bool(eff_mult_summary),
                 }
 
-                # 按校准整池容量计算每位成员的真实占比：只向下收敛至官方已用%，绝不向上甩锅！
-                raw_sum_5h_pct = (sum_5h / full_5h_usd * 100.0) if full_5h_usd > 0 else 0.0
-                raw_sum_wk_pct = (sum_wk / full_wk_usd * 100.0) if full_wk_usd > 0 else 0.0
+                # 按「分模型加权基准费用 / 基准整池容量」计算每位成员的真实占比：只向下收敛至官方已用%，绝不向上甩锅！
+                raw_sum_5h_pct = (sum_5h_w / full_5h_usd * 100.0) if full_5h_usd > 0 else 0.0
+                raw_sum_wk_pct = (sum_wk_w / full_wk_usd * 100.0) if full_wk_usd > 0 else 0.0
                 scale_5h = min(1.0, (used_5h_pct / raw_sum_5h_pct)) if raw_sum_5h_pct > 0 else 1.0
                 scale_wk = min(1.0, (used_week_pct / raw_sum_wk_pct)) if raw_sum_wk_pct > 0 else 1.0
 
@@ -1290,16 +1652,20 @@ class Store:
                 for x in pool_entries.values():
                     c5 = safe_num(x.get("cycle5hCostUsd"))
                     cw = safe_num(x.get("cycleWeeklyCostUsd"))
+                    w5 = safe_num(x.get("weighted5hCostUsd"), c5)
+                    ww = safe_num(x.get("weightedWeeklyCostUsd"), cw)
                     if c5 <= 0 and cw <= 0:
                         continue
-                    pct_5h = round((c5 / full_5h_usd * 100.0) * scale_5h, 1) if (p.get("has5h") and full_5h_usd > 0) else 0.0
-                    pct_wk = round((cw / full_wk_usd * 100.0) * scale_wk, 1) if (p.get("hasWeekly") and full_wk_usd > 0) else 0.0
+                    pct_5h = round((w5 / full_5h_usd * 100.0) * scale_5h, 1) if (p.get("has5h") and full_5h_usd > 0) else 0.0
+                    pct_wk = round((ww / full_wk_usd * 100.0) * scale_wk, 1) if (p.get("hasWeekly") and full_wk_usd > 0) else 0.0
                     attributed_5h_pct += pct_5h
                     attributed_wk_pct += pct_wk
                     item_out = {
                         **x,
                         "cycle5hCostUsd": round(c5, 4),
                         "cycleWeeklyCostUsd": round(cw, 4),
+                        "weighted5hCostUsd": round(w5, 4),
+                        "weightedWeeklyCostUsd": round(ww, 4),
                         "cycle5hPoolPct": pct_5h,
                         "cycleWeeklyPoolPct": pct_wk,
                     }
@@ -1312,6 +1678,8 @@ class Store:
                             "pctWeekly": pct_wk,
                             "cost5h": round(c5, 4),
                             "costWeekly": round(cw, 4),
+                            "weightedCostWeekly": round(ww, 4),
+                            "avgMultiplier": round(safe_num(x.get("avgMultiplier"), 1.0), 2),
                         }
                     )
 
@@ -1347,8 +1715,8 @@ class Store:
                                 "type": "unattributed_gap",
                                 "severity": "warn" if gap_ratio < 0.6 else "danger",
                                 "poolKey": pk,
-                                "title": f"{plabel} {b_name}存在 {un_pct:.1f}% 未归因消耗（约 ${g_usd:.1f}）",
-                                "detail": f"官方已用 {u_pct:.1f}%，已接入成员仅对上 {max(0.0, u_pct - un_pct):.1f}%（${rep_usd:.2f}），存在未上报缺口{suspect_hint}",
+                                "title": f"{plabel} {b_name}存在 {un_pct:.1f}% 未归因消耗（折合基准约 ${g_usd:.1f}）",
+                                "detail": f"官方已用 {u_pct:.1f}%，已接入成员按分模型倍率核算共占 {max(0.0, u_pct - un_pct):.1f}%（原始 ${rep_usd:.2f}），存在未上报缺口{suspect_hint}",
                             }
                         )
 
@@ -1590,6 +1958,7 @@ def main() -> None:
         cfg.get("startDate") or "2026-12-06",
         cfg.get("startHour") or "00:00",
         cfg.get("poolEstimates") or {},
+        cfg.get("modelMultipliers") or {},
     )
     host = str(cfg["host"])
     port = int(cfg["port"])

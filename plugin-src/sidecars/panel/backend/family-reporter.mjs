@@ -146,6 +146,27 @@ function pickQuotaPools(pools) {
       cycleWeeklyCalls: Math.round(safeNumber(p.cycleWeekly?.calls)),
       cycleWeeklyTokens: Math.round(safeNumber(p.cycleWeekly?.tokens)),
       cycleWeeklyCostUsd: Number(safeNumber(p.cycleWeekly?.costUsd).toFixed(4)),
+      ...(p.rateEstimate && typeof p.rateEstimate === 'object'
+        ? {
+            rateEstimate: {
+              eqFull5hUsd: p.rateEstimate.eqFull5hUsd != null ? Number(safeNumber(p.rateEstimate.eqFull5hUsd).toFixed(2)) : null,
+              eqFullWeeklyUsd: p.rateEstimate.eqFullWeeklyUsd != null ? Number(safeNumber(p.rateEstimate.eqFullWeeklyUsd).toFixed(2)) : null,
+              samples5h: Math.round(safeNumber(p.rateEstimate.samples5h)),
+              samplesWeekly: Math.round(safeNumber(p.rateEstimate.samplesWeekly)),
+              source5h: p.rateEstimate.source5h ? String(p.rateEstimate.source5h) : null,
+              sourceWeekly: p.rateEstimate.sourceWeekly ? String(p.rateEstimate.sourceWeekly) : null,
+              models: Array.isArray(p.rateEstimate.models)
+                ? p.rateEstimate.models
+                    .filter((m) => m && typeof m === 'object' && m.model && safeNumber(m.multiplier) > 0)
+                    .map((m) => ({
+                      model: String(m.model),
+                      multiplier: Number(safeNumber(m.multiplier).toFixed(2)),
+                      samples: Math.round(safeNumber(m.samples)),
+                    }))
+                : [],
+            },
+          }
+        : {}),
     }));
 }
 
